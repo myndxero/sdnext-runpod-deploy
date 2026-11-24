@@ -1,149 +1,129 @@
-# SD.Next RunPod Automated Deployment Suite (`v3.1.0`)
+# SD.Next RunPod Automated Deployment Suite (`v3.2.0`)
 
 End-to-end automated deployment, **Front-End RunPod GPU Selector & Provisioner**, **Google Drive** & **Direct Phone Storage (Android/iOS)** integration, **2026 Model & Extension Suite**, **Real-Time Output Streamer**, **GPU Idle Cost Guard**, and **Self-Healing Supervisor** for [SD.Next (`vladmandic/sdnext`)](https://github.com/vladmandic/sdnext).
 
 ---
 
-## Features at a Glance
+## What's New & Fixed in `v3.2.0`
 
-1. **Front-End RunPod GPU Auto-Selector & Pod Provisioner (`--provision` / `--wizard` / `--list-gpus`)**
-   - Queries the RunPod GraphQL API for live GPU stock, Secure vs. Community cloud availability, and hourly pricing.
-   - Automatically matches the best-value GPU tier (`16gb`, `24gb`, `48gb`, `80gb`, or `auto` based on your chosen model profile).
-   - Creates the Pod, mounts `/workspace`, base64-injects `deploy-sdnext.sh` and your tokens/configs (`RCLONE_CONFIG_B64`, `HF_TOKEN`, `CIVITAI_TOKEN`, `TAILSCALE_AUTH_KEY`), and boots the entire stack unattended.
-
-2. **Google Drive Bidirectional Integration (`rclone`)**
-   - **3 Auth Modes**: Base64 config (`RCLONE_CONFIG_B64`), zero-OAuth Google Cloud Service Account (`GDRIVE_SERVICE_ACCOUNT_B64`), or interactive headless wizard (`./deploy-sdnext.sh --drive-auth`).
-   - **3 Storage Modes**: `sync` (periodic + real-time delta copy), `mount` (`rclone mount` FUSE VFS cache), or `hybrid`.
-   - Restores `models/`, `models/Lora`, `models/embeddings`, `models/ESRGAN`, `models/yolo`, `wildcards/`, and `config.json` / `ui-config.json` / `styles.csv` on boot, and backs up `outputs/`, configs, and crash bundles.
-
-3. **Direct Phone Storage Integration (Android & iOS — 3 Built-In Modes)**
-   - **Mode A (`--phone-host 100.x.y.z` — Phone as Remote Storage like Google Drive)**:
-     - Runs **Userspace Tailscale** (`tailscaled --tun=userspace-networking`, requiring zero root `/dev/net/tun` privileges inside RunPod containers) + `rclone` over SFTP/WebDAV/FTP.
-     - Connects to your Android phone (**Termux `sshd`**, **Material Files**, **Cx File Explorer**, **Round Sync**) or iPhone/iPad (**Secure ShellFish**, **FE File Explorer**, **Documents**).
-     - Pulls checkpoints, LoRAs, embeddings, init-images (`inputs/`), and configs from your phone on boot (capped by `PHONE_MAX_PULL_GB`), and pushes generated images/videos directly to your phone.
-   - **Mode B (`--phone-webdav` — Mount the RunPod Pod as a Native Drive on Your Phone)**:
-     - Starts an authenticated WebDAV server on port `7861` (`https://<pod-id>-7861.proxy.runpod.net`).
-     - Mount directly inside iOS **Files** (*Connect to Server*) or Android file managers to browse `outputs/` and drag-and-drop LoRAs or camera photos into the pod.
-   - **Mode C (`SYNCTHING_ENABLED=1` — Peer-to-Peer Real-Time Sync)**:
-     - Runs a headless Syncthing P2P daemon that pairs with **Syncthing-Fork** (Android) or **Möbius Sync** (iOS) using your phone's 56-character Device ID over encrypted global relays.
-
-4. **2026 Model Profiles, CivitAI API v1 Resolver & Utility Resource Pack**
-   - **Profiles**: `minimal` (SDXL + VAE), `core` (SD 1.5, SDXL, FLUX.1 Schnell FP8, FLUX.2 Klein 4B FP8), `flux` (adds FLUX.1 Dev & FLUX 3 Image Klein 5.6B), `video` (adds Wan 2.2 T2V 14B & HunyuanVideo), and `full` (adds Qwen-Image 2512 & Edit 2511).
-   - **Utility Resource Pack (`DOWNLOAD_RESOURCE_PACK=1`)**: Automatically installs `4x-UltraSharp.pth`, `4x-AnimeSharp.pth`, YOLOv8 detailer detectors (`face_yolov8m.pt`, `hand_yolov8n.pt`, `person_yolov8m-seg.pt`), and `EasyNegative.safetensors`.
-   - **CivitAI API v1 Resolver**: Pass `civitai://VERSION_ID` or `https://civitai.com/api/download/models/VERSION_ID` to `MODEL_URLS`, `LORA_URLS`, or `EMBEDDING_URLS` — resolves the true `.safetensors` filename automatically and verifies header integrity.
-
-5. **Real-Time Output Streamer, GPU Idle Cost Guard & Self-Healing Supervisor**
-   - **Instant Output Watcher (`inotifywait`)**: Watches `outputs/` for file-write completion and pushes new images/videos to Google Drive and Phone storage within ~4 seconds.
-   - **GPU Idle Cost Guard (`--idle-shutdown MIN`)**: Monitors `nvidia-smi` utilization every 30s; if GPU usage stays below `3%` for `MIN` minutes, runs a final Drive + Phone backup and stops the RunPod pod automatically.
-   - **Self-Healing Crash Analyzer**: Inspects `sdnext.log` on crash to auto-remediate `CUDA out of memory` (escalates `--medvram` -> `--lowvram`), `No space left on device` (purges tmp/pip/uv caches), and faulty extensions (quarantines crashing extension to `extensions-disabled/`), then uploads a `.tar.gz` diagnostic crash bundle to Google Drive and Phone storage.
+1. **Upstream `vladmandic/sdnext` `launch.py` & `installer.py` Pipeline Alignment**:
+   - Uses SD.Next's actual entrypoint (`launch.py`) and invokes its full installer workflow (`install_gradio`, `check_torch`, `check_onnx`, `check_transformers`, `check_diffusers`, `install_requirements`, `install_submodules`, `install_extensions`, `update_state`) with native `--uv` acceleration and `--quick` subsequent restarts.
+   - Uses SD.Next's current CLI flags (`--auth` instead of legacy `--gradio-auth`, `--medvram` / `--lowvram` instead of `--medvram-sdxl`, and `-f` when running as root).
+   - Creates the Python virtual environment with `--system-site-packages` (`VENV_SYSTEM_SITE_PACKAGES=1`) by default so pre-installed CUDA PyTorch wheels on RunPod's `runpod/pytorch:*` containers are reused immediately without a 6 GB re-download.
+2. **RunPod Container Start Command SSH & Environment Preservation**:
+   - When used as a RunPod Template **Container Start Command**, automatically exports container env vars to `/etc/rp_environment`, provisions `~/.ssh/authorized_keys` from RunPod's `$PUBLIC_KEY`, and starts `/usr/sbin/sshd` so you never lose RunPod SSH or Web Terminal access.
+3. **Compact RunPod GraphQL Provisioner Bootstrap**:
+   - `--provision` and `--wizard` now inject a compact GitHub `curl` bootstrap into `dockerArgs` instead of an 88 KB base64 blob, avoiding RunPod GraphQL and Docker command-line length limits.
+4. **Hardened Shell Error Handling & Cross-Platform Portability**:
+   - Scoped `IFS` strictly to `read` calls so array expansions (`${LAUNCH_ARGS[*]}`) never inherit `|` or newline delimiters.
+   - Replaced all short-circuit `[[ cond ]] && cmd` expressions with explicit `if ...; then ...; fi` guards so false conditions never trigger `trap ERR` under `set -Euo pipefail`.
 
 ---
 
-## Quick Start
+## Step-by-Step Instructions: Setting Up & Booting on RunPod
 
-### Option 1: One-Line Bootstrap Inside a RunPod Pod
-Paste into your RunPod Pod terminal or Pod Template **Start Command**:
+You can boot this suite on RunPod in **three ways** depending on your workflow.
+
+### Method A: Paste into RunPod's "Container Start Command" (100% Automatic on Every Boot)
+
+1. Log in to [RunPod](https://www.runpod.io/console/pods) and click **Deploy** (or **Templates** $\rightarrow$ **New Template**).
+2. Choose any official RunPod PyTorch image, e.g.:
+   ```text
+   runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
+   ```
+3. Click **Edit Template** / **Customize Deployment** and set:
+   - **Container Start Command**:
+     ```bash
+     bash -c "curl -fsSL https://raw.githubusercontent.com/myndxero/sdnext-runpod-deploy/main/deploy-sdnext.sh -o /workspace/deploy-sdnext.sh && chmod +x /workspace/deploy-sdnext.sh && exec /workspace/deploy-sdnext.sh"
+     ```
+   - **Container Disk**: `40 GB`
+   - **Volume Disk**: `100 GB` (or attach a **Network Volume** mounted at `/workspace`)
+   - **Expose HTTP Ports**: `7860,7861` (`7860` = SD.Next WebUI, `7861` = optional Phone WebDAV server)
+   - **Expose TCP Ports**: `22`
+4. *(Optional)* Under **Environment Variables**, add any settings you want:
+   | Key | Example Value | Purpose |
+   | :--- | :--- | :--- |
+   | `MODEL_PROFILE` | `core` | `minimal`, `core`, `flux`, `video`, or `full` |
+   | `RCLONE_CONFIG_B64` | `W2dkcml2ZV0KdHlw...` | Output of `base64 -w0 ~/.config/rclone/rclone.conf` for automatic Google Drive restore & backup |
+   | `HF_TOKEN` | `hf_xxxx` | HuggingFace token (required for gated `flux1-dev` / `flux3-klein`) |
+   | `CIVITAI_TOKEN` | `xxxx` | CivitAI API token for custom LoRAs/checkpoints |
+   | `GRADIO_AUTH` | `admin:secret123` | Password-protects the public RunPod WebUI (`--auth`) |
+   | `IDLE_SHUTDOWN_MINUTES` | `45` | Auto-backs up to Drive/Phone and stops the pod after 45 mins of GPU idle (`<3%`) |
+   | `POD_WEBDAV_ENABLED` | `1` | Exposes pod files on port `7861` so iOS **Files** / Android can mount the pod as a drive |
+5. Deploy the pod! Once initialization completes, open:
+   ```text
+   https://<YOUR_POD_ID>-7860.proxy.runpod.net
+   ```
+
+---
+
+### Method B: Run Inside an Existing Pod's Web Terminal or SSH
+
+If you already started a RunPod pod with default settings, open the **Web Terminal** (or SSH into the pod) and run:
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/myndxero/sdnext-runpod-deploy/main/deploy-sdnext.sh -o /workspace/deploy-sdnext.sh && chmod +x /workspace/deploy-sdnext.sh && /workspace/deploy-sdnext.sh
+curl -fsSL https://raw.githubusercontent.com/myndxero/sdnext-runpod-deploy/main/deploy-sdnext.sh -o /workspace/deploy-sdnext.sh
+chmod +x /workspace/deploy-sdnext.sh
+/workspace/deploy-sdnext.sh
 ```
 
-### Option 2: Front-End GPU Selection & Pod Provisioning (From Your Local Machine)
+Useful flags when running manually inside the pod:
+- **Dry-run first (preview everything without changing disk)**:
+  ```bash
+  /workspace/deploy-sdnext.sh --dry-run
+  ```
+- **Interactive Google Drive authorization wizard**:
+  ```bash
+  /workspace/deploy-sdnext.sh --drive-auth
+  ```
+- **Update SD.Next and all 14 extensions to latest commits**:
+  ```bash
+  /workspace/deploy-sdnext.sh --update
+  ```
+- **Download extra CivitAI / HuggingFace LoRAs on boot**:
+  ```bash
+  /workspace/deploy-sdnext.sh --lora-urls "civitai://123456 civitai://789012"
+  ```
+
+---
+
+### Method C: Front-End Auto-GPU Selector & Provisioner (Run from Your Laptop / PC)
+
+If you want the script itself to query RunPod's live GPU inventory, pick the best available GPU for your budget, and create the pod automatically from your computer:
+
 ```bash
 git clone https://github.com/myndxero/sdnext-runpod-deploy.git
 cd sdnext-runpod-deploy
 
-# View live RunPod GPU stock & hourly prices:
-export RUNPOD_API_KEY="rp_your_api_key"
+export RUNPOD_API_KEY="rp_your_api_key_here"
+
+# 1. View live RunPod GPU availability & hourly prices:
 ./deploy-sdnext.sh --list-gpus --gpu-tier 24gb
 
-# Auto-select the best 24GB+ GPU and deploy the pod with your settings:
+# 2. Or launch the interactive TUI wizard:
+./deploy-sdnext.sh --wizard
+
+# 3. Or auto-provision a 24GB+ GPU pod directly from the command line:
 export RCLONE_CONFIG_B64="$(base64 -w0 ~/.config/rclone/rclone.conf)"
 export HF_TOKEN="hf_your_token"
-export CIVITAI_TOKEN="your_civitai_token"
 ./deploy-sdnext.sh --provision --gpu-tier 24gb --model-profile core --idle-shutdown 45
-
-# Or run the interactive TUI wizard:
-./deploy-sdnext.sh --wizard
-```
-
-### Option 3: Connect Your Phone's Storage (Android & iOS)
-View the full built-in setup walkthrough anytime:
-```bash
-./deploy-sdnext.sh --phone-setup-guide
-```
-
-#### Direct Pull/Push from Your Phone (SFTP / WebDAV over Userspace Tailscale)
-```bash
-export TAILSCALE_AUTH_KEY="tskey-auth-xxxxx"
-export PHONE_PASS="your-phone-sftp-password"
-
-./deploy-sdnext.sh \
-  --phone-host 100.x.y.z \
-  --phone-port 8022 \
-  --phone-protocol sftp \
-  --phone-user u0_a245 \
-  --phone-path /sdcard/SDNext
-```
-
-#### Mount the Pod as a Network Drive on iOS "Files" or Android
-```bash
-POD_WEBDAV_USER="sdnext" POD_WEBDAV_PASS="secret123" ./deploy-sdnext.sh --phone-webdav
-# Connect from your phone to: https://<pod-id>-7861.proxy.runpod.net
 ```
 
 ---
 
-## CLI Reference
+## Connecting Your Phone's Storage (Android & iOS)
 
-```text
-Usage: deploy-sdnext.sh [options]
+Run `./deploy-sdnext.sh --phone-setup-guide` anytime for full details.
 
-Front-End GPU Selection & RunPod Provisioning:
-  --wizard                 Interactive TUI wizard (select GPU, profile, Drive & Phone sync)
-  --list-gpus              Query RunPod API for live GPU availability/pricing and exit
-  --provision              Auto-select optimal available GPU on RunPod and deploy pod
-  --gpu-tier TIER          auto (default) | 16gb | 24gb | 48gb | 80gb
-  --max-price USD          Maximum hourly GPU price in USD (default: 2.50)
-  --cloud TYPE             SECURE | COMMUNITY | ALL (default: ALL)
-  --volume-id ID           Attach existing RunPod Network Volume ID
-  --pod-name NAME          RunPod pod name (default: sdnext-webui)
-
-In-Pod Installation & Lifecycle:
-  --update                 git pull SD.Next and all extensions before launching
-  --reinstall              Wipe venv and force a full dependency reinstall
-  --skip-install           Skip installer step (launch an existing install)
-  --skip-launch            Install everything and sync storage, but do not start server
-  --skip-extensions        Do not clone/update extensions
-  --skip-models            Do not download the model library
-  --no-resource-pack       Skip the utility resource pack (upscalers, YOLOv8 detailers, embeddings)
-  --model-profile P        minimal | core (default) | flux | video | full
-  --lora-urls "U1 U2"      Extra LoRA URLs or civitai://VERSION_IDs to download
-  --supervise              Restart server automatically on crash with self-healing (default)
-  --background, -b         Single run in background, health-check, then exit
-  --foreground             Single run in foreground (no auto-restart)
-  --idle-shutdown MIN      Auto-backup and stop RunPod pod after MIN minutes of GPU idle (<3%)
-  --port N                 WebUI port (default: 7860)
-  --extra-args "..."       Extra CLI args appended to webui.py
-  --smoke-test             Generate a test image via REST API after first start
-  --dry-run                Print full execution plan and exit without changes
-  --workspace DIR          Workspace root (default: /workspace)
-  --branch NAME            SD.Next git branch (default: master)
-
-Google Drive Integration:
-  --no-drive               Disable Google Drive sync
-  --drive-auth             Interactive headless Google Drive OAuth wizard
-  --drive-mode MODE        sync (default) | mount (rclone FUSE mount) | hybrid
-  --drive-pull             Run one-shot restore from Google Drive and exit
-  --drive-push             Run one-shot backup to Google Drive and exit
-
-Phone Storage Integration (Android & iOS):
-  --phone-setup-guide      Print step-by-step Android & iOS phone storage setup guide and exit
-  --phone-host IP          Enable phone storage sync at IP (Tailscale 100.x.y.z or LAN IP)
-  --phone-port PORT        Phone server port (default: 8022 for Termux SFTP, 8080 for WebDAV)
-  --phone-protocol PROTO   sftp (default) | webdav | ftp
-  --phone-user USER        Phone SFTP/WebDAV username
-  --phone-path PATH        Folder path on phone (default: /sdcard/SDNext)
-  --phone-webdav           Start authenticated WebDAV server on pod (port 7861) for iOS/Android
-  --phone-pull             Run one-shot pull from Phone storage and exit
-  --phone-push             Run one-shot push to Phone storage and exit
-```
+1. **Pull Models/Inputs from Phone & Push Outputs to Phone (`--phone-host`)**:
+   - Install **Tailscale** on your phone (note its `100.x.y.z` IP) and start an SFTP/WebDAV server (**Termux `sshd`** or **Material Files** on Android; **Secure ShellFish** or **FE File Explorer** on iOS).
+   - Run:
+     ```bash
+     TAILSCALE_AUTH_KEY="tskey-auth-xxxx" PHONE_PASS="your-pass" \
+     /workspace/deploy-sdnext.sh --phone-host 100.x.y.z --phone-port 8022 --phone-user u0_a245 --phone-path /sdcard/SDNext
+     ```
+2. **Mount the Pod as a Drive on Your Phone (`--phone-webdav`)**:
+   - Run `/workspace/deploy-sdnext.sh --phone-webdav` (or set `POD_WEBDAV_ENABLED=1`).
+   - Connect iOS **Files** (*Connect to Server*) or Android **Material Files** to `https://<pod-id>-7861.proxy.runpod.net`.
+3. **Peer-to-Peer Syncthing (`SYNCTHING_ENABLED=1`)**:
+   - Set `SYNCTHING_ENABLED=1` and `SYNCTHING_PHONE_ID="YOUR-56-CHAR-DEVICE-ID"` to pair automatically with **Syncthing-Fork** (Android) or **Möbius Sync** (iOS).

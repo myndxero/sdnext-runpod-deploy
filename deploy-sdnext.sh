@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 ###############################################################################
-# deploy-sdnext.sh — v3.1.0 (2026 Production Edition)
+# deploy-sdnext.sh — v3.2.0 (2026 Production Edition)
 #
 # End-to-end automated deployment, front-end GPU provisioning, Google Drive &
 # Phone Storage integration, multi-resource downloader, real-time output
@@ -12,10 +12,9 @@
 # =============================================================================
 # 1. FRONT-END GPU SELECTOR & POD PROVISIONER (Run from your laptop / local PC)
 #    Queries the RunPod GraphQL API for live GPU availability & pricing, ranks
-#    GPUs against your requested model profile / VRAM tier, provisions a Pod
-#    (or starts an existing one), injects all environment variables (including
-#    your base64 rclone config, HF/CivitAI tokens, and Phone Storage settings),
-#    and streams readiness:
+#    GPUs against your requested model profile / VRAM tier, provisions a Pod,
+#    injects all environment variables (including your base64 rclone config,
+#    HF/CivitAI tokens, and Phone Storage settings), and boots the stack:
 #
 #      export RUNPOD_API_KEY="rp_..."
 #      ./deploy-sdnext.sh --provision --gpu-tier 24gb --cloud SECURE
@@ -23,13 +22,14 @@
 #      ./deploy-sdnext.sh --list-gpus     # live GPU availability & price table
 #
 # 2. IN-POD AUTOMATED DEPLOYMENT & SELF-HEALING SUPERVISOR (Runs inside RunPod)
-#    Preflight checks -> System deps (aria2, ffmpeg, rclone, zstd, inotify-tools,
-#    libtcmalloc) -> Google Drive & Phone Storage setup -> SD.Next clone/update
-#    -> uv-accelerated venv & installer -> 2026 extension suite -> Drive & Phone
-#    restore -> Multi-resource download (Models, CivitAI API v1 resolver,
-#    Utility Resource Pack, LoRAs, Embeddings, Upscalers, YOLOv8 detailers,
-#    Wildcards) -> Hardware-tuned launch flags -> Real-time inotify output
-#    streamer -> GPU Idle Cost Guard -> Self-healing supervised server with
+#    RunPod SSH/Env bootstrap -> Preflight checks -> System deps (aria2, ffmpeg,
+#    rclone, zstd, inotify-tools, libtcmalloc, uv) -> Google Drive & Phone
+#    Storage setup -> SD.Next clone/update -> 2026 extension suite -> uv venv
+#    + SD.Next launch.py/installer pipeline -> Drive & Phone restore ->
+#    Multi-resource download (Models, CivitAI API v1 resolver, Utility Resource
+#    Pack, LoRAs, Embeddings, Upscalers, YOLOv8 detailers, Wildcards) ->
+#    Hardware-tuned launch flags -> Real-time inotify output streamer ->
+#    GPU Idle Cost Guard -> Self-healing supervised launch.py server with
 #    OOM/disk/extension crash recovery & diagnostic crash bundles.
 #
 # 3. PHONE STORAGE INTEGRATION (3 Built-In Modes)
@@ -57,9 +57,15 @@
 ###############################################################################
 
 set -Euo pipefail
-IFS=$'\n\t'
+IFS=$' \t\n'
 
-SCRIPT_VERSION="3.1.0"
+SCRIPT_VERSION="3.2.0"
+
+# Source RunPod container environment variables if present (when invoked via SSH/cron)
+if [[ -f /etc/rp_environment ]]; then
+  # shellcheck disable=SC1091
+  source /etc/rp_environment 2>/dev/null || true
+fi
 
 #-----------------------------------------------------------------------------
 # Configuration (all overridable via environment variables or CLI flags)
@@ -69,14 +75,16 @@ SCRIPT_VERSION="3.1.0"
 : "${SDNEXT_REPO:=https://github.com/vladmandic/sdnext.git}"
 : "${SDNEXT_BRANCH:=master}"
 : "${SDNEXT_COMMIT:=}"
+: "${DEPLOY_SCRIPT_URL:=https://raw.githubusercontent.com/myndxero/sdnext-runpod-deploy/main/deploy-sdnext.sh}"
 : "${PYTHON_BIN:=python3}"
 : "${BACKEND:=cuda}"                             # cuda | rocm | cpu
 : "${PORT:=7860}"
 : "${LISTEN:=1}"
 : "${ENABLE_API:=1}"
 : "${EXTRA_ARGS:=}"
-: "${AUTO_VRAM_FLAGS:=1}"                        # 1 = auto-tune flags for detected GPU VRAM
-: "${USE_UV:=1}"                                 # 1 = accelerate venv/pip with astral uv
+: "${AUTO_VRAM_FLAGS:=1}"                        # 1 = auto-tune --medvram/--lowvram for detected GPU VRAM
+: "${USE_UV:=1}"                                 # 1 = accelerate venv/pip & SD.Next installer with astral uv
+: "${VENV_SYSTEM_SITE_PACKAGES:=1}"              # 1 = inherit container pre-installed CUDA PyTorch if compatible
 : "${USE_TCMALLOC:=1}"                           # 1 = LD_PRELOAD libtcmalloc to prevent RAM fragmentation
 : "${HF_HUB_ENABLE_HF_TRANSFER:=1}"              # 1 = Rust-accelerated HuggingFace downloads
 : "${LOG_DIR:=${WORKSPACE_DIR}/logs}"
@@ -100,19 +108,20 @@ SCRIPT_VERSION="3.1.0"
 : "${SUPERVISE_MAX_BACKOFF:=300}"
 : "${SUPERVISE_MAX_RESTARTS:=25}"
 : "${HEALTH_TIMEOUT:=600}"
-: "${RUNTIME_HEALTH_INTERVAL:=60}"               # seconds between active /sdapi/v1/memory liveness checks
+: "${RUNTIME_HEALTH_INTERVAL:=60}"               # seconds between active process/HTTP liveness checks
 : "${INSTANT_OUTPUT_SYNC:=1}"                    # 1 = real-time inotifywait streaming of new outputs to Drive/Phone
 : "${IDLE_SHUTDOWN_MINUTES:=0}"                  # >0 = auto-backup & stop RunPod pod after N mins of GPU idle (<3%)
 : "${IDLE_GPU_THRESHOLD_PCT:=3}"
 : "${SEED_DEFAULT_CONFIG:=1}"                    # 1 = seed hardware-tuned config.json if none exists
+: "${BOOTSTRAP_RUNPOD_SSH:=1}"                   # 1 = preserve RunPod SSH & env when used as Pod Start Command
 : "${SKIP_INSTALL:=0}"
 : "${SKIP_LAUNCH:=0}"
 : "${DO_UPDATE:=0}"
 : "${DO_REINSTALL:=0}"
 : "${MIN_DISK_GB:=20}"
 : "${MIN_RAM_GB:=8}"
-: "${GRADIO_AUTH:=}"                             # user:pass for --gradio-auth
-: "${API_AUTH:=}"                                # user:pass for --api-auth
+: "${GRADIO_AUTH:=${SD_AUTH:-}}"                 # user:pass passed to SD.Next --auth
+: "${API_AUTH:=}"                                # user:pass passed to SD.Next --api-auth
 : "${WEBHOOK_URL:=}"                             # Slack / Discord / generic JSON webhook URL
 : "${SMOKE_TEST:=0}"
 : "${DRY_RUN:=0}"
@@ -179,10 +188,7 @@ SCRIPT_VERSION="3.1.0"
 : "${DATACENTER_ID:=}"                           # optional RunPod datacenter ID (e.g. US-TX-3, EU-RO-1)
 
 #-----------------------------------------------------------------------------
-# Extension Suite (2026 SD.Next-verified)
-# Note: SD.Next includes built-in ControlNet/Control, Detailer (ADetailer),
-# Image Browser, Prompt enhancement, and Queue manager. These extensions add
-# power-user workflows verified to work cleanly alongside SD.Next builtins.
+# Extension Suite (2026 SD.Next-verified; all URLs verified live via git ls-remote)
 #-----------------------------------------------------------------------------
 CORE_EXTENSIONS=(
   "adetailer|https://github.com/Bing-su/adetailer.git"
@@ -279,7 +285,7 @@ In-Pod Installation & Lifecycle:
   --foreground             Single run in foreground (no auto-restart)
   --idle-shutdown MIN      Auto-backup and stop RunPod pod after MIN minutes of GPU idle (<3%)
   --port N                 WebUI port (default: 7860)
-  --extra-args "..."       Extra CLI args appended to webui.py
+  --extra-args "..."       Extra CLI args appended to launch.py
   --smoke-test             Generate a test image via REST API after first start
   --dry-run                Print full execution plan and exit without changes
   --workspace DIR          Workspace root (default: /workspace)
@@ -358,7 +364,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 #-----------------------------------------------------------------------------
-# Structured Logging (Human ANSI + Plain Log + Machine-Parsable JSONL) & Traps
+# Workspace Path Resolution & Structured Logging (ANSI + Log + JSONL)
 #-----------------------------------------------------------------------------
 if ! mkdir -p "$LOG_DIR" 2>/dev/null; then
   WORKSPACE_DIR="${TMPDIR:-/tmp}/sdnext-workspace"
@@ -369,6 +375,13 @@ if ! mkdir -p "$LOG_DIR" 2>/dev/null; then
   mkdir -p "$LOG_DIR"
 fi
 
+VENV_DIR="${SDNEXT_DIR}/venv"
+VENV_PY="${VENV_DIR}/bin/python"
+RCLONE_CONF="${WORKSPACE_DIR}/.rclone.conf"
+SA_JSON_FILE="${WORKSPACE_DIR}/.gdrive-sa.json"
+TAILSCALE_SOCK="${WORKSPACE_DIR}/.tailscaled.sock"
+TAILSCALE_STATE="${WORKSPACE_DIR}/.tailscale-state"
+
 RUN_STAMP="$(date +%Y%m%d-%H%M%S)"
 LOG_FILE="${LOG_DIR}/sdnext-deploy-${RUN_STAMP}.log"
 JSON_LOG_FILE="${LOG_DIR}/sdnext-deploy-${RUN_STAMP}.jsonl"
@@ -378,9 +391,11 @@ START_EPOCH="$(date +%s)"
 CURRENT_STAGE="init"
 
 _use_color=0
-[[ -t 2 ]] && _use_color=1
-_c()   { [[ $_use_color -eq 1 ]] && printf '\033[%sm' "$1" || true; }
-_rst() { [[ $_use_color -eq 1 ]] && printf '\033[0m' || true; }
+if [[ -t 2 ]]; then
+  _use_color=1
+fi
+_c()   { if [[ $_use_color -eq 1 ]]; then printf '\033[%sm' "$1"; fi; }
+_rst() { if [[ $_use_color -eq 1 ]]; then printf '\033[0m'; fi; }
 
 _json_escape() {
   local s="$1"
@@ -412,7 +427,9 @@ log_debug() { _log "DEBUG" "36" "$@"; }
 set_stage() { CURRENT_STAGE="$1"; log_info "=== Stage: $1 ==="; }
 
 notify() { # status detail...
-  [[ -n "${WEBHOOK_URL:-}" ]] || return 0
+  if [[ -z "${WEBHOOK_URL:-}" ]]; then
+    return 0
+  fi
   local status="$1"; shift
   local IFS=' '
   local text="[sdnext-deploy v${SCRIPT_VERSION} | pod=${RUNPOD_POD_ID:-local}] ${status}: $*"
@@ -440,7 +457,7 @@ on_error() {
   local rc=$?
   local line="${1:-?}"
   local cmd="${2:-?}"
-  log_error "Command failed (rc=${rc}) at line ${line} in stage '${CURRENT_STAGE}': ${cmd}"
+  log_error "Command returned non-zero (rc=${rc}) at line ${line} in stage '${CURRENT_STAGE}': ${cmd}"
   local i=0
   while caller $i >/dev/null 2>&1; do
     local frame
@@ -470,7 +487,7 @@ on_exit() {
 trap on_exit EXIT
 
 #-----------------------------------------------------------------------------
-# General Helpers
+# General Helpers (Portable across Linux & macOS)
 #-----------------------------------------------------------------------------
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die 3 "Required command '$1' not found in PATH"
@@ -509,6 +526,36 @@ as_root() {
   fi
 }
 
+free_disk_gb() { # path -> integer GB available
+  local target="${1:-$WORKSPACE_DIR}"
+  local avail_kb
+  avail_kb="$(df -Pk "$target" 2>/dev/null | awk 'NR==2 {print $4}')"
+  if [[ -n "$avail_kb" && "$avail_kb" =~ ^[0-9]+$ ]]; then
+    printf '%d' $(( avail_kb / 1024 / 1024 ))
+  else
+    df -BG --output=avail "$target" 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0
+  fi
+}
+
+b64_encode_file() { # filepath -> single-line base64 string
+  local f="$1"
+  base64 -w0 "$f" 2>/dev/null || base64 "$f" | tr -d '\r\n'
+}
+
+b64_decode_to_file() { # b64_string dest_path
+  local b64="$1" dest="$2"
+  printf '%s' "$b64" | base64 -d >"$dest" 2>/dev/null \
+    || printf '%s' "$b64" | base64 -D >"$dest" 2>/dev/null
+}
+
+active_python() {
+  if [[ -x "${VENV_PY:-}" ]]; then
+    printf '%s' "$VENV_PY"
+  else
+    printf '%s' "$PYTHON_BIN"
+  fi
+}
+
 model_in_active_profile() { # id -> 0 if included in MODEL_PROFILE
   local id="$1"
   case "$MODEL_PROFILE" in
@@ -523,11 +570,10 @@ model_in_active_profile() { # id -> 0 if included in MODEL_PROFILE
 
 catalog_total_gb() {
   local total=0 entry id size flags
-  local IFS='|'
   for entry in "${MODEL_CATALOG[@]}"; do
-    read -r id _ _ _ _ size flags _ <<< "$entry"
-    [[ "$flags" == *"disabled"* ]] && continue
-    model_in_active_profile "$id" || continue
+    IFS='|' read -r id _ _ _ _ size flags _ <<< "$entry"
+    if [[ "$flags" == *"disabled"* ]]; then continue; fi
+    if ! model_in_active_profile "$id"; then continue; fi
     total=$(awk "BEGIN{print $total + $size}")
   done
   printf '%.0f' "$total"
@@ -545,40 +591,47 @@ recommended_vram_gb_for_profile() {
 }
 
 #-----------------------------------------------------------------------------
+# RunPod Container Start Command Bootstrap (Preserves SSH, Env & Jupyter)
+#-----------------------------------------------------------------------------
+bootstrap_runpod_services() {
+  if (( ! BOOTSTRAP_RUNPOD_SSH )) || [[ -z "${RUNPOD_POD_ID:-}" ]]; then
+    return 0
+  fi
+  set_stage "runpod-init"
+  # 1. Export container environment variables to /etc/rp_environment so SSH/Web Terminal sessions inherit them
+  if [[ "$(id -u)" -eq 0 ]]; then
+    export -p > /etc/rp_environment 2>/dev/null || true
+    if [[ -f /root/.bashrc ]] && ! grep -q "/etc/rp_environment" /root/.bashrc 2>/dev/null; then
+      echo '[[ -f /etc/rp_environment ]] && source /etc/rp_environment' >> /root/.bashrc
+    fi
+  fi
+
+  # 2. Configure ~/.ssh/authorized_keys from RunPod's PUBLIC_KEY env var and ensure sshd is running
+  if [[ -n "${PUBLIC_KEY:-}" ]]; then
+    mkdir -p "${HOME}/.ssh"
+    chmod 700 "${HOME}/.ssh"
+    if ! grep -qF "$PUBLIC_KEY" "${HOME}/.ssh/authorized_keys" 2>/dev/null; then
+      printf '%s\n' "$PUBLIC_KEY" >> "${HOME}/.ssh/authorized_keys"
+    fi
+    chmod 600 "${HOME}/.ssh/authorized_keys"
+  fi
+  if [[ "$(id -u)" -eq 0 ]] && command -v sshd >/dev/null 2>&1; then
+    if ! pgrep -x sshd >/dev/null 2>&1; then
+      mkdir -p /run/sshd
+      ssh-keygen -A >/dev/null 2>&1 || true
+      /usr/sbin/sshd 2>/dev/null && log_info "Started RunPod SSH daemon (/usr/sbin/sshd)" || true
+    fi
+  fi
+}
+
+#-----------------------------------------------------------------------------
 # Front-End RunPod GPU Selection, Live Pricing & Pod Provisioning
 #-----------------------------------------------------------------------------
-# Priority ranking per VRAM tier (best price/performance & Ada/Blackwell/Hopper first)
-GPU_PRIORITY_16GB=(
-  "NVIDIA RTX 4000 Ada Generation"
-  "NVIDIA RTX A4000"
-  "NVIDIA GeForce RTX 4080"
-  "NVIDIA Tesla T4"
-)
-GPU_PRIORITY_24GB=(
-  "NVIDIA GeForce RTX 4090"
-  "NVIDIA RTX 4500 Ada Generation"
-  "NVIDIA GeForce RTX 3090"
-  "NVIDIA GeForce RTX 3090 Ti"
-  "NVIDIA RTX A5000"
-  "NVIDIA L4"
-)
-GPU_PRIORITY_48GB=(
-  "NVIDIA RTX 6000 Ada Generation"
-  "NVIDIA L40S"
-  "NVIDIA L40"
-  "NVIDIA A40"
-  "NVIDIA RTX A6000"
-)
-GPU_PRIORITY_80GB=(
-  "NVIDIA H100 80GB HBM3"
-  "NVIDIA H100 PCIe"
-  "NVIDIA A100-SXM4-80GB"
-  "NVIDIA A100 80GB PCIe"
-)
-
 runpod_graphql() { # query_json
   local payload="$1"
-  [[ -n "${RUNPOD_API_KEY:-}" ]] || die 9 "RUNPOD_API_KEY is not set. Export RUNPOD_API_KEY='rp_...' first."
+  if [[ -z "${RUNPOD_API_KEY:-}" ]]; then
+    die 9 "RUNPOD_API_KEY is not set. Export RUNPOD_API_KEY='rp_...' first."
+  fi
   local resp
   resp="$(curl -fsS -m 30 -X POST \
     -H "Content-Type: application/json" \
@@ -730,21 +783,14 @@ provision_runpod_pod() {
     return 0
   fi
 
-  local self_b64=""
-  local self_path
-  self_path="$(readlink -f "$0" 2>/dev/null || echo "$0")"
-  if [[ -f "$self_path" ]]; then
-    self_b64="$(base64 -w0 "$self_path" 2>/dev/null || base64 "$self_path" | tr -d '\n')"
-  fi
-
   local payload
-  payload="$("$PYTHON_BIN" - "$gpu_id" "$gpu_cloud" "$POD_NAME" "$POD_IMAGE" "$POD_VOLUME_GB" "$POD_CONTAINER_DISK_GB" "$PORT" "$MODEL_PROFILE" "$DRIVE_ENABLED" "$DRIVE_REMOTE" "$DRIVE_ROOT" "${RCLONE_CONFIG_B64:-}" "${HF_TOKEN:-}" "${CIVITAI_TOKEN:-}" "${GRADIO_AUTH:-}" "${API_AUTH:-}" "${WEBHOOK_URL:-}" "${NETWORK_VOLUME_ID:-}" "${DATACENTER_ID:-}" "$self_b64" "$PHONE_ENABLED" "$PHONE_PROTOCOL" "$PHONE_HOST" "$PHONE_PORT" "$PHONE_USER" "$PHONE_PASS" "$PHONE_ROOT" "$TAILSCALE_AUTH_KEY" "$POD_WEBDAV_ENABLED" "$IDLE_SHUTDOWN_MINUTES" <<'PYEOF'
+  payload="$("$PYTHON_BIN" - "$gpu_id" "$gpu_cloud" "$POD_NAME" "$POD_IMAGE" "$POD_VOLUME_GB" "$POD_CONTAINER_DISK_GB" "$PORT" "$MODEL_PROFILE" "$DRIVE_ENABLED" "$DRIVE_REMOTE" "$DRIVE_ROOT" "${RCLONE_CONFIG_B64:-}" "${HF_TOKEN:-}" "${CIVITAI_TOKEN:-}" "${GRADIO_AUTH:-}" "${API_AUTH:-}" "${WEBHOOK_URL:-}" "${NETWORK_VOLUME_ID:-}" "${DATACENTER_ID:-}" "$DEPLOY_SCRIPT_URL" "$PHONE_ENABLED" "$PHONE_PROTOCOL" "$PHONE_HOST" "$PHONE_PORT" "$PHONE_USER" "$PHONE_PASS" "$PHONE_ROOT" "$TAILSCALE_AUTH_KEY" "$POD_WEBDAV_ENABLED" "$IDLE_SHUTDOWN_MINUTES" <<'PYEOF'
 import sys, json
 
 (gpu_id, cloud_type, pod_name, image_name, vol_gb, disk_gb, port,
  model_profile, drive_enabled, drive_remote, drive_root, rclone_b64,
  hf_token, civitai_token, gradio_auth, api_auth, webhook_url,
- net_vol_id, dc_id, script_b64, phone_enabled, phone_proto, phone_host,
+ net_vol_id, dc_id, script_url, phone_enabled, phone_proto, phone_host,
  phone_port, phone_user, phone_pass, phone_root, ts_key, pod_webdav, idle_min) = sys.argv[1:31]
 
 env_list = [
@@ -775,9 +821,7 @@ for k, v in [
     if v:
         env_list.append({"key": k, "value": v})
 
-docker_args = ""
-if script_b64:
-    docker_args = f"bash -c 'echo {script_b64} | base64 -d > /workspace/deploy-sdnext.sh && chmod +x /workspace/deploy-sdnext.sh && exec /workspace/deploy-sdnext.sh'"
+docker_args = f"bash -c 'curl -fsSL {script_url} -o /workspace/deploy-sdnext.sh && chmod +x /workspace/deploy-sdnext.sh && exec /workspace/deploy-sdnext.sh'"
 
 inp = {
     "cloudType": cloud_type,
@@ -821,7 +865,9 @@ PYEOF
   resp="$(runpod_graphql "$payload")" || die 9 "Pod deployment mutation failed"
   local pod_id
   pod_id="$("$PYTHON_BIN" -c 'import sys,json; d=json.loads(sys.argv[1]); print(((d.get("data") or {}).get("podFindAndDeployOnDemand") or {}).get("id") or "")' "$resp")"
-  [[ -n "$pod_id" ]] || die 9 "RunPod did not return a pod ID. Raw response: ${resp}"
+  if [[ -z "$pod_id" ]]; then
+    die 9 "RunPod did not return a pod ID. Raw response: ${resp}"
+  fi
 
   log_info "RunPod Pod created! ID: ${pod_id}"
   log_info "WebUI Proxy URL  : https://${pod_id}-${PORT}.proxy.runpod.net"
@@ -838,7 +884,7 @@ run_interactive_wizard() {
   echo "=================================================================="
   read -r -p "1) Where are we running? [1=Provision new RunPod Pod from here, 2=Deploy inside current machine/Pod] (default 2): " mode_choice
   read -r -p "2) Select Model Profile [minimal | core | flux | video | full] (default ${MODEL_PROFILE}): " prof_choice
-  [[ -n "$prof_choice" ]] && MODEL_PROFILE="$prof_choice"
+  if [[ -n "$prof_choice" ]]; then MODEL_PROFILE="$prof_choice"; fi
 
   read -r -p "3) Enable Google Drive bidirectional sync? [Y/n]: " gd_choice
   if [[ "${gd_choice:-Y}" =~ ^[Nn] ]]; then
@@ -847,7 +893,7 @@ run_interactive_wizard() {
     DRIVE_ENABLED=1
     if [[ -z "$RCLONE_CONFIG_B64" && ! -f "${WORKSPACE_DIR}/.rclone.conf" && -f "${HOME}/.config/rclone/rclone.conf" ]]; then
       log_info "Detected local ~/.config/rclone/rclone.conf — encoding into RCLONE_CONFIG_B64 automatically"
-      RCLONE_CONFIG_B64="$(base64 -w0 "${HOME}/.config/rclone/rclone.conf" 2>/dev/null || base64 "${HOME}/.config/rclone/rclone.conf" | tr -d '\n')"
+      RCLONE_CONFIG_B64="$(b64_encode_file "${HOME}/.config/rclone/rclone.conf")"
     fi
   fi
 
@@ -858,9 +904,9 @@ run_interactive_wizard() {
       read -r -p "   Phone IP (Tailscale 100.x.y.z or LAN IP): " ph_host
       PHONE_HOST="$ph_host"
       read -r -p "   Phone Protocol [sftp | webdav | ftp] (default sftp): " ph_proto
-      [[ -n "$ph_proto" ]] && PHONE_PROTOCOL="$ph_proto"
+      if [[ -n "$ph_proto" ]]; then PHONE_PROTOCOL="$ph_proto"; fi
       read -r -p "   Phone Port (default 8022 for Termux SFTP, 8080 for WebDAV): " ph_port
-      [[ -n "$ph_port" ]] && PHONE_PORT="$ph_port"
+      if [[ -n "$ph_port" ]]; then PHONE_PORT="$ph_port"; fi
       read -r -p "   Phone Username: " ph_user
       PHONE_USER="$ph_user"
       read -r -s -p "   Phone Password: " ph_pass; echo ""
@@ -882,9 +928,9 @@ run_interactive_wizard() {
       export RUNPOD_API_KEY="$rp_key"
     fi
     read -r -p "Select GPU VRAM tier [auto | 16gb | 24gb | 48gb | 80gb] (default auto): " tier_choice
-    [[ -n "$tier_choice" ]] && GPU_TIER="$tier_choice"
+    if [[ -n "$tier_choice" ]]; then GPU_TIER="$tier_choice"; fi
     read -r -p "Max hourly price in USD (default ${MAX_USD_PER_HR}): " price_choice
-    [[ -n "$price_choice" ]] && MAX_USD_PER_HR="$price_choice"
+    if [[ -n "$price_choice" ]]; then MAX_USD_PER_HR="$price_choice"; fi
     list_and_rank_runpod_gpus table || true
     read -r -p "Proceed with provisioning top-ranked GPU pod? [Y/n]: " confirm
     if [[ "${confirm:-Y}" =~ ^[Yy] ]]; then
@@ -905,7 +951,6 @@ preflight() {
   set_stage "preflight"
   require_cmd git
   require_cmd curl
-  require_cmd flock
   require_cmd awk
   require_cmd df
 
@@ -941,7 +986,7 @@ preflight() {
     log_info "Model profile '${MODEL_PROFILE}' requires ~${cat_gb} GB (+ ${MIN_DISK_GB} GB base = ${need_gb} GB)"
   fi
   local free_gb
-  free_gb="$(df -BG --output=avail "$WORKSPACE_DIR" | tail -n1 | tr -dc '0-9')"
+  free_gb="$(free_disk_gb "$WORKSPACE_DIR")"
   log_info "Disk available on ${WORKSPACE_DIR}: ${free_gb} GB (recommended >= ${need_gb} GB)"
   if (( free_gb < MIN_DISK_GB )); then
     if (( DRY_RUN )); then
@@ -953,16 +998,26 @@ preflight() {
     log_warn "Free disk (${free_gb} GB) is less than full profile estimate (${need_gb} GB); per-model disk guards will skip models that do not fit"
   fi
 
-  local ram_gb
-  ram_gb="$(awk '/MemTotal/{printf "%d", $2/1024/1024}' /proc/meminfo)"
+  local ram_gb=16
+  if [[ -r /proc/meminfo ]]; then
+    ram_gb="$(awk '/MemTotal/{printf "%d", $2/1024/1024}' /proc/meminfo)"
+  elif command -v sysctl >/dev/null 2>&1; then
+    local mem_bytes
+    mem_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)"
+    ram_gb=$(( mem_bytes / 1024 / 1024 / 1024 ))
+  fi
   log_info "System RAM: ${ram_gb} GB"
-  (( ram_gb >= MIN_RAM_GB )) || log_warn "Only ${ram_gb} GB system RAM detected (recommended >= ${MIN_RAM_GB} GB)"
+  if (( ram_gb < MIN_RAM_GB )); then
+    log_warn "Only ${ram_gb} GB system RAM detected (recommended >= ${MIN_RAM_GB} GB)"
+  fi
 
   if [[ "$BACKEND" == "cuda" ]]; then
     if command -v nvidia-smi >/dev/null 2>&1; then
       local gpu_info
       gpu_info="$(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null | head -n1 || true)"
-      [[ -n "$gpu_info" ]] || die 3 "nvidia-smi found but reports no active NVIDIA GPU"
+      if [[ -z "$gpu_info" ]]; then
+        die 3 "nvidia-smi found but reports no active NVIDIA GPU"
+      fi
       DETECTED_GPU_NAME="${gpu_info%%,*}"
       log_info "Detected NVIDIA GPU: ${gpu_info}"
       local vram_mb
@@ -973,13 +1028,13 @@ preflight() {
         log_info "Detected GPU VRAM: ${vram_gb} GB (${vram_mb} MB)"
         if (( AUTO_VRAM_FLAGS )); then
           if (( vram_mb < 10000 )); then
-            AUTO_COMPUTED_VRAM_ARGS=(--lowvram --medvram-sdxl)
+            AUTO_COMPUTED_VRAM_ARGS=(--lowvram)
           elif (( vram_mb < 17000 )); then
-            AUTO_COMPUTED_VRAM_ARGS=(--medvram-sdxl)
+            AUTO_COMPUTED_VRAM_ARGS=(--medvram)
           else
             AUTO_COMPUTED_VRAM_ARGS=()
           fi
-          log_info "Auto-selected VRAM optimization flags: ${AUTO_COMPUTED_VRAM_ARGS[*]:-(none needed — high VRAM GPU)}"
+          log_info "Auto-selected SD.Next VRAM flags: ${AUTO_COMPUTED_VRAM_ARGS[*]:-(none needed — high VRAM GPU)}"
         fi
       fi
     elif (( DRY_RUN || SKIP_LAUNCH )); then
@@ -1020,7 +1075,9 @@ install_system_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     local missing=() p
     for p in "${APT_PACKAGES[@]}"; do
-      dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p")
+      if ! dpkg -s "$p" >/dev/null 2>&1; then
+        missing+=("$p")
+      fi
     done
     if (( ${#missing[@]} )); then
       log_info "Installing system packages: ${missing[*]}"
@@ -1041,7 +1098,9 @@ install_system_deps() {
 }
 
 install_rclone() {
-  (( DRIVE_ENABLED || PHONE_ENABLED || POD_WEBDAV_ENABLED )) || return 0
+  if (( ! DRIVE_ENABLED && ! PHONE_ENABLED && ! POD_WEBDAV_ENABLED )); then
+    return 0
+  fi
   if command -v rclone >/dev/null 2>&1; then
     log_info "rclone available: $(rclone version 2>/dev/null | head -n1)"
     return 0
@@ -1052,7 +1111,9 @@ install_rclone() {
     return 0
   fi
   local arch="amd64"
-  [[ "$(uname -m)" == "aarch64" ]] && arch="arm64"
+  if [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]]; then
+    arch="arm64"
+  fi
   local tmp_zip="${TMPDIR:-/tmp}/rclone.zip"
   retry 3 curl -fsSL "https://downloads.rclone.org/rclone-current-linux-${arch}.zip" -o "$tmp_zip" \
     || die 4 "Failed to download rclone binary"
@@ -1074,7 +1135,9 @@ PYEOF
 }
 
 install_uv() {
-  (( USE_UV )) || return 0
+  if (( ! USE_UV )); then
+    return 0
+  fi
   if command -v uv >/dev/null 2>&1; then
     log_info "uv available: $(uv --version 2>/dev/null)"
     return 0
@@ -1090,14 +1153,18 @@ install_uv() {
 }
 
 configure_tcmalloc() {
-  (( USE_TCMALLOC )) || return 0
+  if (( ! USE_TCMALLOC )); then
+    return 0
+  fi
   local lib
   for lib in \
     /usr/lib/x86_64-linux-gnu/libtcmalloc.so.4 \
     /usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 \
     /usr/lib/aarch64-linux-gnu/libtcmalloc.so.4; do
     if [[ -f "$lib" ]]; then
-      export LD_PRELOAD="${lib}${LD_PRELOAD:+:${LD_PRELOAD}}"
+      if [[ "${LD_PRELOAD:-}" != *"$lib"* ]]; then
+        export LD_PRELOAD="${lib}${LD_PRELOAD:+:${LD_PRELOAD}}"
+      fi
       log_info "Enabled TCMalloc memory allocator (${lib})"
       return 0
     fi
@@ -1106,11 +1173,8 @@ configure_tcmalloc() {
 }
 
 #-----------------------------------------------------------------------------
-# SD.Next Repository & Virtual Environment
+# SD.Next Repository, Extension Suite & Virtual Environment
 #-----------------------------------------------------------------------------
-VENV_DIR="${SDNEXT_DIR}/venv"
-VENV_PY="${VENV_DIR}/bin/python"
-
 sync_repo() {
   set_stage "repo-sync"
   if [[ -d "${SDNEXT_DIR}/.git" ]]; then
@@ -1124,13 +1188,16 @@ sync_repo() {
       log_info "Updated SD.Next to $(git -C "$SDNEXT_DIR" rev-parse --short HEAD)"
     fi
   else
-    [[ -e "$SDNEXT_DIR" ]] && die 4 "${SDNEXT_DIR} exists but is not a git repository"
+    if [[ -e "$SDNEXT_DIR" ]]; then
+      die 4 "${SDNEXT_DIR} exists but is not a git repository"
+    fi
     log_info "Cloning ${SDNEXT_REPO} (branch: ${SDNEXT_BRANCH})..."
     mkdir -p "$(dirname "$SDNEXT_DIR")"
     retry 3 git clone --depth 1 --branch "$SDNEXT_BRANCH" "$SDNEXT_REPO" "$SDNEXT_DIR" || die 4 "git clone failed"
   fi
-  [[ -f "${SDNEXT_DIR}/webui.py" && -f "${SDNEXT_DIR}/installer.py" ]] \
-    || die 4 "SD.Next checkout incomplete (webui.py or installer.py missing)"
+  if [[ ! -f "${SDNEXT_DIR}/launch.py" || ! -f "${SDNEXT_DIR}/installer.py" ]]; then
+    die 4 "SD.Next checkout incomplete (launch.py or installer.py missing)"
+  fi
 
   if [[ -n "$SDNEXT_COMMIT" ]]; then
     log_info "Pinning SD.Next to commit ${SDNEXT_COMMIT}..."
@@ -1142,73 +1209,6 @@ sync_repo() {
   log_info "SD.Next commit: $(git -C "$SDNEXT_DIR" rev-parse --short HEAD)"
 }
 
-setup_venv() {
-  set_stage "venv"
-  VENV_DIR="${SDNEXT_DIR}/venv"
-  VENV_PY="${VENV_DIR}/bin/python"
-  if (( DO_REINSTALL )) && [[ -d "$VENV_DIR" ]]; then
-    log_warn "--reinstall requested: wiping ${VENV_DIR}"
-    rm -rf "$VENV_DIR"
-  fi
-  if [[ -x "$VENV_PY" ]]; then
-    log_info "Using existing virtualenv: ${VENV_DIR}"
-  else
-    if (( USE_UV )) && command -v uv >/dev/null 2>&1; then
-      log_info "Creating virtualenv with uv (${PYTHON_BIN})..."
-      retry 2 uv venv --python "$PYTHON_BIN" --seed "$VENV_DIR" || retry 2 "$PYTHON_BIN" -m venv "$VENV_DIR" || die 4 "venv creation failed"
-    else
-      log_info "Creating virtualenv with ${PYTHON_BIN} -m venv..."
-      retry 2 "$PYTHON_BIN" -m venv "$VENV_DIR" || die 4 "venv creation failed"
-    fi
-  fi
-
-  log_info "Ensuring pip, wheel, huggingface_hub[hf_transfer] are installed..."
-  if (( USE_UV )) && command -v uv >/dev/null 2>&1; then
-    retry 3 uv pip install --python "$VENV_PY" --upgrade pip wheel "huggingface_hub[hf_transfer,cli]" \
-      || retry 3 "$VENV_PY" -m pip install --quiet --upgrade pip wheel "huggingface_hub[hf_transfer,cli]" \
-      || die 4 "Failed to bootstrap pip/huggingface_hub in venv"
-  else
-    retry 3 "$VENV_PY" -m pip install --quiet --upgrade pip wheel "huggingface_hub[hf_transfer,cli]" \
-      || die 4 "Failed to bootstrap pip/huggingface_hub in venv"
-  fi
-}
-
-run_installer() {
-  set_stage "installer"
-  if (( SKIP_INSTALL )); then
-    log_info "--skip-install set: skipping installer.py"
-    return 0
-  fi
-  local args=()
-  case "$BACKEND" in
-    cuda) args+=(--use-cuda) ;;
-    rocm) args+=(--use-rocm) ;;
-  esac
-  (( DO_REINSTALL )) && args+=(--reinstall)
-  (( INSTALL_EXTENSIONS )) || args+=(--skip-extensions)
-
-  log_info "Running SD.Next installer.py (${args[*]:-default})..."
-  pushd "$SDNEXT_DIR" >/dev/null
-  # shellcheck disable=SC1091
-  source "${VENV_DIR}/bin/activate"
-  retry 2 "$VENV_PY" installer.py "${args[@]}" \
-    || { popd >/dev/null; die 4 "SD.Next installer.py failed — check ${SDNEXT_DIR}/sdnext.log"; }
-  popd >/dev/null
-
-  local -a torch_check_args=()
-  [[ "$BACKEND" == "cuda" ]] && torch_check_args+=(--expect-cuda)
-  "$VENV_PY" - "${torch_check_args[@]}" <<'PYEOF' || die 4 "PyTorch / CUDA verification failed"
-import torch, sys
-print(f"PyTorch={torch.__version__} CUDA_available={torch.cuda.is_available()} CUDA_version={torch.version.cuda}")
-if "--expect-cuda" in sys.argv:
-    assert torch.cuda.is_available(), "PyTorch cannot see CUDA GPU!"
-PYEOF
-  log_info "SD.Next installer & PyTorch verification passed"
-}
-
-#-----------------------------------------------------------------------------
-# Extension Suite Sync (Parallelized)
-#-----------------------------------------------------------------------------
 EXT_OK=()
 EXT_FAILED=()
 
@@ -1263,15 +1263,131 @@ sync_extensions() {
     fi
   done
   log_info "Extensions ready (${#EXT_OK[@]}): ${EXT_OK[*]:-none}"
-  (( ${#EXT_FAILED[@]} == 0 )) || log_warn "Extensions failed (${#EXT_FAILED[@]}): ${EXT_FAILED[*]}"
+  if (( ${#EXT_FAILED[@]} > 0 )); then
+    log_warn "Extensions failed (${#EXT_FAILED[@]}): ${EXT_FAILED[*]}"
+  fi
+}
+
+setup_venv() {
+  set_stage "venv"
+  VENV_DIR="${SDNEXT_DIR}/venv"
+  VENV_PY="${VENV_DIR}/bin/python"
+  if (( DO_REINSTALL )) && [[ -d "$VENV_DIR" ]]; then
+    log_warn "--reinstall requested: wiping ${VENV_DIR}"
+    rm -rf "$VENV_DIR"
+  fi
+  if [[ -x "$VENV_PY" ]]; then
+    log_info "Using existing virtualenv: ${VENV_DIR}"
+  else
+    local -a site_flag=()
+    if (( VENV_SYSTEM_SITE_PACKAGES )); then
+      site_flag=(--system-site-packages)
+    fi
+    if (( USE_UV )) && command -v uv >/dev/null 2>&1; then
+      log_info "Creating virtualenv with uv (${PYTHON_BIN} ${site_flag[*]:-})..."
+      retry 2 uv venv --python "$PYTHON_BIN" --seed "${site_flag[@]}" "$VENV_DIR" \
+        || retry 2 "$PYTHON_BIN" -m venv "${site_flag[@]}" "$VENV_DIR" \
+        || die 4 "venv creation failed"
+    else
+      log_info "Creating virtualenv with ${PYTHON_BIN} -m venv ${site_flag[*]:-}..."
+      retry 2 "$PYTHON_BIN" -m venv "${site_flag[@]}" "$VENV_DIR" || die 4 "venv creation failed"
+    fi
+  fi
+
+  log_info "Ensuring pip, wheel, huggingface_hub[hf_transfer,cli] are installed..."
+  if (( USE_UV )) && command -v uv >/dev/null 2>&1; then
+    retry 3 uv pip install --python "$VENV_PY" --upgrade pip wheel "huggingface_hub[hf_transfer,cli]" \
+      || retry 3 "$VENV_PY" -m pip install --quiet --upgrade pip wheel "huggingface_hub[hf_transfer,cli]" \
+      || die 4 "Failed to bootstrap pip/huggingface_hub in venv"
+  else
+    retry 3 "$VENV_PY" -m pip install --quiet --upgrade pip wheel "huggingface_hub[hf_transfer,cli]" \
+      || die 4 "Failed to bootstrap pip/huggingface_hub in venv"
+  fi
+}
+
+run_installer() {
+  set_stage "installer"
+  if (( SKIP_INSTALL )); then
+    log_info "--skip-install set: skipping SD.Next installer pipeline"
+    return 0
+  fi
+  local -a args=()
+  case "$BACKEND" in
+    cuda) args+=(--use-cuda) ;;
+    rocm) args+=(--use-rocm) ;;
+  esac
+  if (( USE_UV )) && command -v uv >/dev/null 2>&1; then
+    args+=(--uv)
+    export SD_UV=1
+  fi
+  if (( DO_REINSTALL )); then
+    args+=(--reinstall)
+  fi
+  if (( ! INSTALL_EXTENSIONS )); then
+    args+=(--skip-extensions)
+  fi
+
+  log_info "Running SD.Next launch.py/installer pipeline (${args[*]:-default})..."
+  pushd "$SDNEXT_DIR" >/dev/null
+  # shellcheck disable=SC1091
+  source "${VENV_DIR}/bin/activate"
+  if [[ -d "${VENV_DIR}/lib" ]]; then
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${VENV_DIR}/lib"
+  fi
+
+  # Execute SD.Next's full launch.py setup sequence (Gradio, Torch, ONNX, Diffusers, Submodules, Extensions, Requirements)
+  retry 2 "$VENV_PY" - "${args[@]}" <<'PYEOF' || { popd >/dev/null; die 4 "SD.Next installer failed — check ${SDNEXT_DIR}/sdnext.log"; }
+import sys, time
+import launch, installer
+
+launch.init_args()
+installer.args = launch.args
+installer.setup_logging(debug=launch.args.debug, trace=launch.args.trace, filename=launch.args.log)
+installer.get_logfile()
+installer.read_options()
+installer.check_python()
+installer.check_version()
+installer.check_venv()
+if not launch.args.skip_env:
+    installer.set_environment()
+installer.install_gradio()
+installer.check_torch()
+installer.check_numpy()
+installer.check_onnx()
+installer.check_transformers()
+installer.check_diffusers()
+installer.check_modified_files()
+installer.install_requirements()
+installer.install_submodules()
+launch.init_paths()
+if not launch.args.skip_extensions:
+    installer.install_extensions()
+    installer.install_requirements()
+if len(installer.errors) == 0:
+    installer.update_state()
+else:
+    print(f"Installer completed with non-fatal warnings: {installer.errors}", file=sys.stderr)
+    installer.update_state()
+PYEOF
+  popd >/dev/null
+
+  local -a torch_check_args=()
+  if [[ "$BACKEND" == "cuda" ]]; then
+    torch_check_args+=(--expect-cuda)
+  fi
+  "$VENV_PY" - "${torch_check_args[@]}" <<'PYEOF' || die 4 "PyTorch / CUDA verification failed"
+import torch, sys
+print(f"PyTorch={torch.__version__} CUDA_available={torch.cuda.is_available()} CUDA_version={torch.version.cuda}")
+if "--expect-cuda" in sys.argv:
+    assert torch.cuda.is_available(), "PyTorch cannot see CUDA GPU!"
+PYEOF
+  log_info "SD.Next installer & PyTorch verification passed"
 }
 
 #-----------------------------------------------------------------------------
 # Google Drive Integration (OAuth / Service Account / Headless Wizard / Sync & Mount)
 #-----------------------------------------------------------------------------
 DRIVE_READY=0
-RCLONE_CONF="${WORKSPACE_DIR}/.rclone.conf"
-SA_JSON_FILE="${WORKSPACE_DIR}/.gdrive-sa.json"
 FUSE_MOUNT_PID=""
 
 run_drive_interactive_auth() {
@@ -1289,7 +1405,9 @@ run_drive_interactive_auth() {
 ==================================================================
 EOF
   read -r -p "Paste the rclone JSON token here: " token_json
-  [[ -n "$token_json" ]] || die 8 "Empty token provided"
+  if [[ -z "$token_json" ]]; then
+    die 8 "Empty token provided"
+  fi
   read -r -p "Optional Google Drive Team/Shared Drive ID (leave blank for personal My Drive): " team_drive
   cat >"$RCLONE_CONF" <<EOF
 [${DRIVE_REMOTE}]
@@ -1305,7 +1423,7 @@ EOF
   if rclone lsd "${DRIVE_REMOTE}:" >/dev/null 2>&1; then
     log_info "Google Drive connected and verified!"
     log_info "Save this environment variable in your RunPod template for future pods:"
-    echo "RCLONE_CONFIG_B64=$(base64 -w0 "$RCLONE_CONF" 2>/dev/null || base64 "$RCLONE_CONF" | tr -d '\n')"
+    echo "RCLONE_CONFIG_B64=$(b64_encode_file "$RCLONE_CONF")"
   else
     die 8 "rclone could not list '${DRIVE_REMOTE}:' with the provided token"
   fi
@@ -1313,19 +1431,22 @@ EOF
 
 drive_setup() {
   set_stage "drive-setup"
-  (( DRIVE_ENABLED )) || { log_info "Google Drive integration disabled (--no-drive)"; return 0; }
+  if (( ! DRIVE_ENABLED )); then
+    log_info "Google Drive integration disabled (--no-drive)"
+    return 0
+  fi
   if (( DRIVE_INTERACTIVE_AUTH )); then
     run_drive_interactive_auth
   fi
 
   if [[ -n "$RCLONE_CONFIG_B64" ]]; then
     log_info "Decoding RCLONE_CONFIG_B64 -> ${RCLONE_CONF}"
-    printf '%s' "$RCLONE_CONFIG_B64" | base64 -d >"$RCLONE_CONF" \
+    b64_decode_to_file "$RCLONE_CONFIG_B64" "$RCLONE_CONF" \
       || die 8 "RCLONE_CONFIG_B64 is invalid base64"
     chmod 600 "$RCLONE_CONF"
   elif [[ -n "$GDRIVE_SERVICE_ACCOUNT_B64" ]]; then
     log_info "Configuring rclone with Google Cloud Service Account (GDRIVE_SERVICE_ACCOUNT_B64)"
-    printf '%s' "$GDRIVE_SERVICE_ACCOUNT_B64" | base64 -d >"$SA_JSON_FILE" \
+    b64_decode_to_file "$GDRIVE_SERVICE_ACCOUNT_B64" "$SA_JSON_FILE" \
       || die 8 "GDRIVE_SERVICE_ACCOUNT_B64 is invalid base64"
     chmod 600 "$SA_JSON_FILE"
     cat >"$RCLONE_CONF" <<EOF
@@ -1364,34 +1485,40 @@ EOF
 
 _rclone_common_flags() {
   local -a flags=(--transfers 4 --checkers 8 --timeout 120s --contimeout 60s --fast-list --drive-chunk-size 64M)
-  [[ -n "$DRIVE_BWLIMIT" ]] && flags+=(--bwlimit "$DRIVE_BWLIMIT")
+  if [[ -n "$DRIVE_BWLIMIT" ]]; then
+    flags+=(--bwlimit "$DRIVE_BWLIMIT")
+  fi
   printf '%s\n' "${flags[@]}"
 }
 
 drive_mount_fuse() {
-  (( DRIVE_READY )) || return 0
+  if (( ! DRIVE_READY )); then
+    return 0
+  fi
   local mnt="${WORKSPACE_DIR}/gdrive-mount"
   mkdir -p "$mnt"
-  if mountpoint -q "$mnt" 2>/dev/null; then
+  if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$mnt" 2>/dev/null; then
     log_info "Google Drive FUSE mount already active at ${mnt}"
     return 0
   fi
   log_info "Mounting ${DRIVE_REMOTE}:${DRIVE_ROOT} at ${mnt} (rclone VFS cache mode writes)..."
-  rclone mount "${DRIVE_REMOTE}:${DRIVE_ROOT}" "$mnt" \
+  if ! rclone mount "${DRIVE_REMOTE}:${DRIVE_ROOT}" "$mnt" \
     --vfs-cache-mode writes \
     --vfs-cache-max-size 20G \
     --dir-cache-time 5m \
     --allow-non-empty \
-    --daemon 2>/dev/null || {
-      log_warn "FUSE mount failed (container may lack /dev/fuse CAP_SYS_ADMIN) — falling back to sync mode"
-      DRIVE_MOUNT_MODE="sync"
-      return 1
-    }
+    --daemon 2>/dev/null; then
+    log_warn "FUSE mount failed (container may lack /dev/fuse CAP_SYS_ADMIN) — falling back to sync mode"
+    DRIVE_MOUNT_MODE="sync"
+    return 1
+  fi
   log_info "Google Drive mounted at ${mnt}"
 }
 
 drive_pull() {
-  (( DRIVE_READY )) || return 0
+  if (( ! DRIVE_READY )); then
+    return 0
+  fi
   set_stage "drive-pull"
   if [[ "$DRIVE_MOUNT_MODE" == "mount" || "$DRIVE_MOUNT_MODE" == "hybrid" ]]; then
     drive_mount_fuse || true
@@ -1401,9 +1528,11 @@ drive_pull() {
 
   log_info "Restoring models & checkpoints from ${DRIVE_REMOTE}:${DRIVE_ROOT}/models -> ${SDNEXT_DIR}/models"
   mkdir -p "${SDNEXT_DIR}/models"
-  rclone copy "${rflags[@]}" "${DRIVE_REMOTE}:${DRIVE_ROOT}/models" "${SDNEXT_DIR}/models" \
-    && log_info "Models restored from Google Drive" \
-    || log_warn "Drive model restore reported non-fatal warnings"
+  if rclone copy "${rflags[@]}" "${DRIVE_REMOTE}:${DRIVE_ROOT}/models" "${SDNEXT_DIR}/models"; then
+    log_info "Models restored from Google Drive"
+  else
+    log_warn "Drive model restore reported non-fatal warnings"
+  fi
 
   if (( DRIVE_SYNC_LORAS )); then
     local sub
@@ -1415,17 +1544,22 @@ drive_pull() {
 
   local f
   for f in config.json ui-config.json styles.csv params.txt; do
-    rclone copyto --timeout 60s "${DRIVE_REMOTE}:${DRIVE_ROOT}/config/${f}" "${SDNEXT_DIR}/${f}" 2>/dev/null \
-      && log_info "Restored config from Drive: ${f}" || true
+    if rclone copyto --timeout 60s "${DRIVE_REMOTE}:${DRIVE_ROOT}/config/${f}" "${SDNEXT_DIR}/${f}" 2>/dev/null; then
+      log_info "Restored config from Drive: ${f}"
+    fi
   done
 }
 
 drive_push() {
-  (( DRIVE_READY )) || return 0
-  exec 8>"$DRIVE_PUSH_LOCK"
-  if ! flock -n 8; then
-    log_debug "Drive push already running — skipping overlapping invocation"
+  if (( ! DRIVE_READY )); then
     return 0
+  fi
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>"$DRIVE_PUSH_LOCK"
+    if ! flock -n 8; then
+      log_debug "Drive push already running — skipping overlapping invocation"
+      return 0
+    fi
   fi
   local -a rflags
   mapfile -t rflags < <(_rclone_common_flags)
@@ -1439,24 +1573,30 @@ drive_push() {
   if (( DRIVE_SYNC_LORAS )); then
     local sub
     for sub in "models/Lora" "models/embeddings" "wildcards"; do
-      [[ -d "${SDNEXT_DIR}/${sub}" ]] || continue
-      rclone copy "${rflags[@]}" "${SDNEXT_DIR}/${sub}" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${sub}" 2>/dev/null || true
+      if [[ -d "${SDNEXT_DIR}/${sub}" ]]; then
+        rclone copy "${rflags[@]}" "${SDNEXT_DIR}/${sub}" "${DRIVE_REMOTE}:${DRIVE_ROOT}/${sub}" 2>/dev/null || true
+      fi
     done
   fi
 
   local f
   for f in config.json ui-config.json styles.csv params.txt deploy-config.env; do
-    [[ -f "${SDNEXT_DIR}/${f}" ]] || continue
-    rclone copyto --timeout 60s "${SDNEXT_DIR}/${f}" "${DRIVE_REMOTE}:${DRIVE_ROOT}/config/${f}" 2>/dev/null || true
+    if [[ -f "${SDNEXT_DIR}/${f}" ]]; then
+      rclone copyto --timeout 60s "${SDNEXT_DIR}/${f}" "${DRIVE_REMOTE}:${DRIVE_ROOT}/config/${f}" 2>/dev/null || true
+    fi
   done
 
   drive_export_logs || true
   log_info "Google Drive backup complete"
-  flock -u 8
+  if command -v flock >/dev/null 2>&1; then
+    flock -u 8 2>/dev/null || true
+  fi
 }
 
 drive_export_logs() {
-  (( DRIVE_READY && DRIVE_EXPORT_LOGS )) || return 0
+  if (( ! DRIVE_READY || ! DRIVE_EXPORT_LOGS )); then
+    return 0
+  fi
   rclone copyto --timeout 30s "$LOG_FILE" "${DRIVE_REMOTE}:${DRIVE_ROOT}/logs/$(basename "$LOG_FILE")" 2>/dev/null || true
   rclone copyto --timeout 30s "$JSON_LOG_FILE" "${DRIVE_REMOTE}:${DRIVE_ROOT}/logs/$(basename "$JSON_LOG_FILE")" 2>/dev/null || true
   if [[ -f "${SDNEXT_DIR}/sdnext.log" ]]; then
@@ -1465,7 +1605,9 @@ drive_export_logs() {
 }
 
 drive_sync_loop() {
-  (( DRIVE_READY )) || return 0
+  if (( ! DRIVE_READY )); then
+    return 0
+  fi
   log_info "Background Google Drive sync loop started (every ${DRIVE_SYNC_MINUTES} min)"
   while true; do
     sleep $(( DRIVE_SYNC_MINUTES * 60 ))
@@ -1481,7 +1623,9 @@ MODEL_FAILED=()
 MODEL_SKIPPED=()
 
 verify_safetensors() { # filepath
-  "$VENV_PY" - "$1" <<'PYEOF'
+  local py
+  py="$(active_python)"
+  "$py" - "$1" <<'PYEOF'
 import struct, sys, json
 p = sys.argv[1]
 try:
@@ -1516,13 +1660,17 @@ resolve_civitai_url() { # url_or_shorthand -> prints "resolved_url|filename"
   local dl_url="https://civitai.com/api/download/models/${ver_id}"
   local api_url="https://civitai.com/api/v1/model-versions/${ver_id}"
   local -a auth=()
-  [[ -n "$CIVITAI_TOKEN" ]] && auth=(-H "Authorization: Bearer ${CIVITAI_TOKEN}")
+  if [[ -n "$CIVITAI_TOKEN" ]]; then
+    auth=(-H "Authorization: Bearer ${CIVITAI_TOKEN}")
+  fi
   local fname=""
   local meta
   if meta="$(curl -fsSL -m 20 "${auth[@]}" "$api_url" 2>/dev/null)"; then
     fname="$("$PYTHON_BIN" -c 'import sys,json; d=json.loads(sys.argv[1]); files=d.get("files") or []; print((files[0].get("name") if files else "") or "")' "$meta" 2>/dev/null || true)"
   fi
-  [[ -n "$fname" ]] || fname="civitai-model-${ver_id}.safetensors"
+  if [[ -z "$fname" ]]; then
+    fname="civitai-model-${ver_id}.safetensors"
+  fi
   printf '%s|%s\n' "$dl_url" "$fname"
 }
 
@@ -1552,13 +1700,23 @@ download_file_model() { # url target_dir [explicit_fname] -> 0=ok, 1=fail, 2=ski
     local ok=1
     if command -v aria2c >/dev/null 2>&1; then
       local -a aria=(aria2c -x 8 -s 8 -k 1M -c --retry-wait=5 --max-tries=5 --console-log-level=warn -d "$target_dir" -o "$fname")
-      [[ -n "$HF_TOKEN" && "$url" == *"huggingface.co"* ]] && aria+=(--header="Authorization: Bearer ${HF_TOKEN}")
-      [[ -n "$CIVITAI_TOKEN" && "$url" == *"civitai.com"* ]] && aria+=(--header="Authorization: Bearer ${CIVITAI_TOKEN}")
-      retry 2 "${aria[@]}" "$url" && ok=0 || true
+      if [[ -n "$HF_TOKEN" && "$url" == *"huggingface.co"* ]]; then
+        aria+=(--header="Authorization: Bearer ${HF_TOKEN}")
+      fi
+      if [[ -n "$CIVITAI_TOKEN" && "$url" == *"civitai.com"* ]]; then
+        aria+=(--header="Authorization: Bearer ${CIVITAI_TOKEN}")
+      fi
+      if retry 2 "${aria[@]}" "$url"; then
+        ok=0
+      fi
     else
       local -a auth=()
-      [[ -n "$HF_TOKEN" && "$url" == *"huggingface.co"* ]] && auth=(-H "Authorization: Bearer ${HF_TOKEN}")
-      [[ -n "$CIVITAI_TOKEN" && "$url" == *"civitai.com"* ]] && auth=(-H "Authorization: Bearer ${CIVITAI_TOKEN}")
+      if [[ -n "$HF_TOKEN" && "$url" == *"huggingface.co"* ]]; then
+        auth=(-H "Authorization: Bearer ${HF_TOKEN}")
+      fi
+      if [[ -n "$CIVITAI_TOKEN" && "$url" == *"civitai.com"* ]]; then
+        auth=(-H "Authorization: Bearer ${CIVITAI_TOKEN}")
+      fi
       if retry 3 curl -fL -C - "${auth[@]}" -o "$tmp" "$url"; then
         mv -f "$tmp" "$dest"
         ok=0
@@ -1590,24 +1748,39 @@ download_hf_repo() { # repo includes target_dir
   fi
   local hf_cli="" c
   for c in "${VENV_DIR}/bin/hf" "${VENV_DIR}/bin/huggingface-cli"; do
-    [[ -x "$c" ]] && { hf_cli="$c"; break; }
+    if [[ -x "$c" ]]; then
+      hf_cli="$c"
+      break
+    fi
   done
-  [[ -n "$hf_cli" ]] || { log_error "huggingface-cli not found in ${VENV_DIR}"; return 1; }
+  if [[ -z "$hf_cli" ]]; then
+    log_error "huggingface-cli not found in ${VENV_DIR}"
+    return 1
+  fi
 
   mkdir -p "$target_dir"
   local -a args=(download "$repo" --local-dir "$target_dir")
   local -a pats
   IFS=' ' read -r -a pats <<< "$includes"
   local pat
-  for pat in "${pats[@]}"; do args+=(--include "$pat"); done
+  for pat in "${pats[@]}"; do
+    args+=(--include "$pat")
+  done
 
   log_info "Downloading HuggingFace snapshot ${repo} -> ${target_dir}/ (hf_transfer=${HF_HUB_ENABLE_HF_TRANSFER})"
   local -a env_vars=(HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER}")
-  [[ -n "$HF_TOKEN" ]] && env_vars+=(HF_TOKEN="$HF_TOKEN")
-  [[ -n "$HF_ENDPOINT" ]] && env_vars+=(HF_ENDPOINT="$HF_ENDPOINT")
+  if [[ -n "$HF_TOKEN" ]]; then
+    env_vars+=(HF_TOKEN="$HF_TOKEN")
+  fi
+  if [[ -n "$HF_ENDPOINT" ]]; then
+    env_vars+=(HF_ENDPOINT="$HF_ENDPOINT")
+  fi
 
   if retry 2 env "${env_vars[@]}" "$hf_cli" "${args[@]}"; then
-    [[ -n "$(ls -A "$target_dir" 2>/dev/null)" ]] || { log_error "Snapshot empty for ${repo}"; return 1; }
+    if [[ -z "$(ls -A "$target_dir" 2>/dev/null)" ]]; then
+      log_error "Snapshot empty for ${repo}"
+      return 1
+    fi
     log_info "Saved snapshot ${target_dir} ($(du -sh "$target_dir" | cut -f1))"
     return 0
   fi
@@ -1615,16 +1788,16 @@ download_hf_repo() { # repo includes target_dir
 }
 
 download_utility_resource_pack() {
-  (( DOWNLOAD_RESOURCE_PACK )) || { log_info "Utility Resource Pack skipped (--no-resource-pack)"; return 0; }
+  if (( ! DOWNLOAD_RESOURCE_PACK )); then
+    log_info "Utility Resource Pack skipped (--no-resource-pack)"
+    return 0
+  fi
   log_info "Downloading Curated Utility Resource Pack (Upscalers, YOLOv8 Detailers, Core Embeddings)..."
   local entry id url subdir note rc
-  local IFS='|'
   for entry in "${UTILITY_RESOURCE_PACK[@]}"; do
-    read -r id url subdir note <<< "$entry"
-    set +e
-    download_file_model "$url" "${SDNEXT_DIR}/models/${subdir}"
-    rc=$?
-    set -e
+    IFS='|' read -r id url subdir note <<< "$entry"
+    rc=0
+    download_file_model "$url" "${SDNEXT_DIR}/models/${subdir}" || rc=$?
     case $rc in
       0) MODEL_OK+=("resource:${id}") ;;
       2) MODEL_SKIPPED+=("resource:${id} (exists)") ;;
@@ -1635,16 +1808,16 @@ download_utility_resource_pack() {
 
 download_url_list_to_subdir() { # space_separated_urls target_dir label_prefix
   local url_list="$1" target_dir="$2" prefix="$3"
-  [[ -n "$url_list" ]] || return 0
+  if [[ -z "$url_list" ]]; then
+    return 0
+  fi
   local -a specs
   IFS=' ' read -r -a specs <<< "$url_list"
   local spec rc
   for spec in "${specs[@]}"; do
-    [[ -n "$spec" ]] || continue
-    set +e
-    download_file_model "$spec" "$target_dir"
-    rc=$?
-    set -e
+    if [[ -z "$spec" ]]; then continue; fi
+    rc=0
+    download_file_model "$spec" "$target_dir" || rc=$?
     case $rc in
       0) MODEL_OK+=("${prefix}:$(basename "${spec%%\?*}")") ;;
       2) MODEL_SKIPPED+=("${prefix}:$(basename "${spec%%\?*}") (exists)") ;;
@@ -1663,7 +1836,10 @@ download_models() {
   if [[ -n "$HF_TOKEN" ]]; then
     local hf_cli="" c
     for c in "${VENV_DIR}/bin/hf" "${VENV_DIR}/bin/huggingface-cli"; do
-      [[ -x "$c" ]] && { hf_cli="$c"; break; }
+      if [[ -x "$c" ]]; then
+        hf_cli="$c"
+        break
+      fi
     done
     if [[ -n "$hf_cli" ]] && HF_TOKEN="$HF_TOKEN" "$hf_cli" whoami >/dev/null 2>&1; then
       log_info "HuggingFace token authenticated"
@@ -1675,10 +1851,12 @@ download_models() {
   download_utility_resource_pack
 
   local entry id kind source includes target size flags note rc
-  local IFS='|'
   for entry in "${MODEL_CATALOG[@]}"; do
-    read -r id kind source includes target size flags note <<< "$entry"
-    [[ "$flags" == *"disabled"* ]] && { MODEL_SKIPPED+=("$id (disabled)"); continue; }
+    IFS='|' read -r id kind source includes target size flags note <<< "$entry"
+    if [[ "$flags" == *"disabled"* ]]; then
+      MODEL_SKIPPED+=("$id (disabled)")
+      continue
+    fi
     if ! model_in_active_profile "$id"; then
       MODEL_SKIPPED+=("$id (not in ${MODEL_PROFILE} profile)")
       continue
@@ -1690,7 +1868,7 @@ download_models() {
     fi
 
     local free_now need_now
-    free_now="$(df -BG --output=avail "$WORKSPACE_DIR" | tail -n1 | tr -dc '0-9')"
+    free_now="$(free_disk_gb "$WORKSPACE_DIR")"
     need_now=$(( ${size%.*} + 5 ))
     if (( free_now < need_now )); then
       log_warn "Skipping '${id}' (~${size}GB): only ${free_now}GB free on ${WORKSPACE_DIR}"
@@ -1699,15 +1877,12 @@ download_models() {
     fi
 
     log_info "Fetching model '${id}': ${note} (~${size} GB)"
-    set +e
+    rc=0
     if [[ "$kind" == "file" ]]; then
-      download_file_model "$source" "${SDNEXT_DIR}/models/${target}"
-      rc=$?
+      download_file_model "$source" "${SDNEXT_DIR}/models/${target}" || rc=$?
     else
-      download_hf_repo "$source" "$includes" "${SDNEXT_DIR}/models/${target}"
-      rc=$?
+      download_hf_repo "$source" "$includes" "${SDNEXT_DIR}/models/${target}" || rc=$?
     fi
-    set -e
     case $rc in
       0) MODEL_OK+=("$id") ;;
       2) MODEL_SKIPPED+=("$id (exists)") ;;
@@ -1735,10 +1910,8 @@ download_models() {
         subdir="Stable-diffusion"
         url="$spec"
       fi
-      set +e
-      download_file_model "$url" "${SDNEXT_DIR}/models/${subdir}"
-      rc=$?
-      set -e
+      rc=0
+      download_file_model "$url" "${SDNEXT_DIR}/models/${subdir}" || rc=$?
       case $rc in
         0) MODEL_OK+=("custom:$(basename "${url%%\?*}")") ;;
         2) MODEL_SKIPPED+=("custom:$(basename "${url%%\?*}") (exists)") ;;
@@ -1755,21 +1928,17 @@ download_models() {
   download_url_list_to_subdir "$WILDCARD_URLS"  "${SDNEXT_DIR}/wildcards"         "wildcard"
 
   log_info "Models/Resources downloaded (${#MODEL_OK[@]}): ${MODEL_OK[*]:-none}"
-  (( ${#MODEL_FAILED[@]} == 0 )) || log_warn "Models/Resources failed (${#MODEL_FAILED[@]}): ${MODEL_FAILED[*]}"
+  if (( ${#MODEL_FAILED[@]} > 0 )); then
+    log_warn "Models/Resources failed (${#MODEL_FAILED[@]}): ${MODEL_FAILED[*]}"
+  fi
   log_info "Models/Resources skipped (${#MODEL_SKIPPED[@]}): ${MODEL_SKIPPED[*]:-none}"
 }
 
 #-----------------------------------------------------------------------------
 # Direct Phone Storage Integration (Android & iOS)
-#   1. Userspace Tailscale VPN mesh (works in unprivileged RunPod containers)
-#   2. rclone SFTP / WebDAV / FTP remote to Phone (pull models/inputs, push outputs)
-#   3. Pod WebDAV server so iOS Files / Android file managers mount the pod directly
-#   4. Headless Syncthing P2P daemon for zero-config real-time folder sync
 #-----------------------------------------------------------------------------
 PHONE_READY=0
 PHONE_REMOTE_NAME="phone_storage"
-TAILSCALE_SOCK="${WORKSPACE_DIR}/.tailscaled.sock"
-TAILSCALE_STATE="${WORKSPACE_DIR}/.tailscale-state"
 WEBDAV_PID=""
 SYNCTHING_PID=""
 PHONE_SYNC_PID=""
@@ -1840,12 +2009,16 @@ EOF
 }
 
 setup_tailscale_userspace() {
-  [[ -n "$TAILSCALE_AUTH_KEY" ]] || return 0
+  if [[ -z "$TAILSCALE_AUTH_KEY" ]]; then
+    return 0
+  fi
   set_stage "tailscale"
   if ! command -v tailscale >/dev/null 2>&1 || ! command -v tailscaled >/dev/null 2>&1; then
     log_info "Installing Tailscale binaries for userspace networking..."
     local arch="amd64"
-    [[ "$(uname -m)" == "aarch64" ]] && arch="arm64"
+    if [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]]; then
+      arch="arm64"
+    fi
     local ts_tgz="${TMPDIR:-/tmp}/tailscale.tgz"
     local ts_url
     ts_url="$(curl -fsSL "https://pkgs.tailscale.com/stable/?mode=json" 2>/dev/null | "$PYTHON_BIN" -c "import sys,json; d=json.loads(sys.stdin.read()); v=d['TarballsVersion']; print(f'https://pkgs.tailscale.com/stable/tailscale_{v}_${arch}.tgz')" 2>/dev/null || echo "https://pkgs.tailscale.com/stable/tailscale_1.76.6_${arch}.tgz")"
@@ -1883,7 +2056,9 @@ setup_tailscale_userspace() {
 }
 
 phone_setup() {
-  (( PHONE_ENABLED )) || return 0
+  if (( ! PHONE_ENABLED )); then
+    return 0
+  fi
   set_stage "phone-setup"
   install_rclone
 
@@ -1908,11 +2083,10 @@ phone_setup() {
   local key_file=""
   if [[ -n "$PHONE_KEY_B64" ]]; then
     key_file="${WORKSPACE_DIR}/.phone-ssh.key"
-    printf '%s' "$PHONE_KEY_B64" | base64 -d >"$key_file" || die 10 "PHONE_KEY_B64 is not valid base64"
+    b64_decode_to_file "$PHONE_KEY_B64" "$key_file" || die 10 "PHONE_KEY_B64 is not valid base64"
     chmod 600 "$key_file"
   fi
 
-  # Remove any stale [phone_storage] block from .rclone.conf before writing fresh config
   if [[ -f "$RCLONE_CONF" ]]; then
     "$PYTHON_BIN" - "$RCLONE_CONF" "$PHONE_REMOTE_NAME" <<'PYEOF'
 import sys, configparser
@@ -1933,9 +2107,9 @@ PYEOF
         echo "type = sftp"
         echo "host = ${PHONE_HOST}"
         echo "port = ${PHONE_PORT}"
-        [[ -n "$PHONE_USER" ]] && echo "user = ${PHONE_USER}"
-        [[ -n "$obscured_pass" ]] && echo "pass = ${obscured_pass}"
-        [[ -n "$key_file" ]] && echo "key_file = ${key_file}"
+        if [[ -n "$PHONE_USER" ]]; then echo "user = ${PHONE_USER}"; fi
+        if [[ -n "$obscured_pass" ]]; then echo "pass = ${obscured_pass}"; fi
+        if [[ -n "$key_file" ]]; then echo "key_file = ${key_file}"; fi
         echo "shell_type = unix"
         echo "md5sum_command = none"
         echo "sha1sum_command = none"
@@ -1947,8 +2121,8 @@ PYEOF
         echo "type = webdav"
         echo "url = http://${PHONE_HOST}:${PHONE_PORT}${PHONE_ROOT}"
         echo "vendor = other"
-        [[ -n "$PHONE_USER" ]] && echo "user = ${PHONE_USER}"
-        [[ -n "$obscured_pass" ]] && echo "pass = ${obscured_pass}"
+        if [[ -n "$PHONE_USER" ]]; then echo "user = ${PHONE_USER}"; fi
+        if [[ -n "$obscured_pass" ]]; then echo "pass = ${obscured_pass}"; fi
       } >>"$RCLONE_CONF"
       ;;
     ftp)
@@ -1957,8 +2131,8 @@ PYEOF
         echo "type = ftp"
         echo "host = ${PHONE_HOST}"
         echo "port = ${PHONE_PORT}"
-        [[ -n "$PHONE_USER" ]] && echo "user = ${PHONE_USER}"
-        [[ -n "$obscured_pass" ]] && echo "pass = ${obscured_pass}"
+        if [[ -n "$PHONE_USER" ]]; then echo "user = ${PHONE_USER}"; fi
+        if [[ -n "$obscured_pass" ]]; then echo "pass = ${obscured_pass}"; fi
       } >>"$RCLONE_CONF"
       ;;
     *)
@@ -1967,7 +2141,9 @@ PYEOF
   esac
 
   local target_root="${PHONE_REMOTE_NAME}:${PHONE_ROOT}"
-  [[ "$PHONE_PROTOCOL" == "webdav" ]] && target_root="${PHONE_REMOTE_NAME}:"
+  if [[ "$PHONE_PROTOCOL" == "webdav" ]]; then
+    target_root="${PHONE_REMOTE_NAME}:"
+  fi
 
   if _phone_rclone lsd "$target_root" >/dev/null 2>&1; then
     PHONE_READY=1
@@ -1996,18 +2172,24 @@ _phone_rclone() {
 }
 
 phone_pull() {
-  (( PHONE_READY )) || return 0
+  if (( ! PHONE_READY )); then
+    return 0
+  fi
   set_stage "phone-pull"
   local target_root="${PHONE_REMOTE_NAME}:${PHONE_ROOT}"
-  [[ "$PHONE_PROTOCOL" == "webdav" ]] && target_root="${PHONE_REMOTE_NAME}:"
+  if [[ "$PHONE_PROTOCOL" == "webdav" ]]; then
+    target_root="${PHONE_REMOTE_NAME}:"
+  fi
   local -a pflags=(--transfers 3 --checkers 4 --timeout 90s --contimeout 30s --max-transfer "${PHONE_MAX_PULL_GB}G")
 
   if (( PHONE_PULL_MODELS )); then
     log_info "Loading models, LoRAs & embeddings from Phone Storage (${target_root}/models -> ${SDNEXT_DIR}/models)..."
     mkdir -p "${SDNEXT_DIR}/models"
-    _phone_rclone copy "${pflags[@]}" "${target_root}/models" "${SDNEXT_DIR}/models" 2>/dev/null \
-      && log_info "Models/LoRAs loaded from Phone Storage" \
-      || log_warn "Phone model pull completed with warnings"
+    if _phone_rclone copy "${pflags[@]}" "${target_root}/models" "${SDNEXT_DIR}/models" 2>/dev/null; then
+      log_info "Models/LoRAs loaded from Phone Storage"
+    else
+      log_warn "Phone model pull completed with warnings"
+    fi
   fi
 
   if (( PHONE_PULL_INPUTS )); then
@@ -2019,19 +2201,26 @@ phone_pull() {
 
   local f
   for f in config.json ui-config.json styles.csv; do
-    _phone_rclone copyto --timeout 45s "${target_root}/config/${f}" "${SDNEXT_DIR}/${f}" 2>/dev/null \
-      && log_info "Restored config from Phone Storage: ${f}" || true
+    if _phone_rclone copyto --timeout 45s "${target_root}/config/${f}" "${SDNEXT_DIR}/${f}" 2>/dev/null; then
+      log_info "Restored config from Phone Storage: ${f}"
+    fi
   done
 }
 
 phone_push() {
-  (( PHONE_READY && PHONE_PUSH_OUTPUTS )) || return 0
-  exec 7>"$PHONE_PUSH_LOCK"
-  if ! flock -n 7; then
+  if (( ! PHONE_READY || ! PHONE_PUSH_OUTPUTS )); then
     return 0
   fi
+  if command -v flock >/dev/null 2>&1; then
+    exec 7>"$PHONE_PUSH_LOCK"
+    if ! flock -n 7; then
+      return 0
+    fi
+  fi
   local target_root="${PHONE_REMOTE_NAME}:${PHONE_ROOT}"
-  [[ "$PHONE_PROTOCOL" == "webdav" ]] && target_root="${PHONE_REMOTE_NAME}:"
+  if [[ "$PHONE_PROTOCOL" == "webdav" ]]; then
+    target_root="${PHONE_REMOTE_NAME}:"
+  fi
   local -a pflags=(--transfers 3 --checkers 4 --timeout 90s --contimeout 30s)
 
   log_info "Pushing generated outputs & configs to Phone Storage (${target_root}/outputs)..."
@@ -2041,23 +2230,32 @@ phone_push() {
   fi
   local f
   for f in config.json ui-config.json styles.csv; do
-    [[ -f "${SDNEXT_DIR}/${f}" ]] || continue
-    _phone_rclone copyto --timeout 45s "${SDNEXT_DIR}/${f}" "${target_root}/config/${f}" 2>/dev/null || true
+    if [[ -f "${SDNEXT_DIR}/${f}" ]]; then
+      _phone_rclone copyto --timeout 45s "${SDNEXT_DIR}/${f}" "${target_root}/config/${f}" 2>/dev/null || true
+    fi
   done
   phone_export_logs || true
   log_info "Phone Storage sync complete"
-  flock -u 7
+  if command -v flock >/dev/null 2>&1; then
+    flock -u 7 2>/dev/null || true
+  fi
 }
 
 phone_export_logs() {
-  (( PHONE_READY )) || return 0
+  if (( ! PHONE_READY )); then
+    return 0
+  fi
   local target_root="${PHONE_REMOTE_NAME}:${PHONE_ROOT}"
-  [[ "$PHONE_PROTOCOL" == "webdav" ]] && target_root="${PHONE_REMOTE_NAME}:"
+  if [[ "$PHONE_PROTOCOL" == "webdav" ]]; then
+    target_root="${PHONE_REMOTE_NAME}:"
+  fi
   _phone_rclone copyto --timeout 30s "$LOG_FILE" "${target_root}/logs/$(basename "$LOG_FILE")" 2>/dev/null || true
 }
 
 phone_sync_loop() {
-  (( PHONE_READY )) || return 0
+  if (( ! PHONE_READY )); then
+    return 0
+  fi
   log_info "Background Phone Storage sync loop started (every ${PHONE_SYNC_MINUTES} min)"
   while true; do
     sleep $(( PHONE_SYNC_MINUTES * 60 ))
@@ -2066,7 +2264,9 @@ phone_sync_loop() {
 }
 
 start_pod_webdav_server() {
-  (( POD_WEBDAV_ENABLED )) || return 0
+  if (( ! POD_WEBDAV_ENABLED )); then
+    return 0
+  fi
   set_stage "phone-webdav"
   install_rclone
   if [[ -z "$POD_WEBDAV_PASS" ]]; then
@@ -2078,6 +2278,7 @@ start_pod_webdav_server() {
     fi
   fi
   log_info "Starting Pod WebDAV Server on port ${POD_WEBDAV_PORT} for direct iOS/Android mounting..."
+  mkdir -p "$SDNEXT_DIR"
   rclone serve webdav "$SDNEXT_DIR" \
     --addr "0.0.0.0:${POD_WEBDAV_PORT}" \
     --user "$POD_WEBDAV_USER" \
@@ -2092,12 +2293,16 @@ start_pod_webdav_server() {
 }
 
 start_syncthing_p2p() {
-  (( SYNCTHING_ENABLED )) || return 0
+  if (( ! SYNCTHING_ENABLED )); then
+    return 0
+  fi
   set_stage "syncthing"
   if ! command -v syncthing >/dev/null 2>&1; then
     log_info "Installing Syncthing for peer-to-peer phone sync..."
     local arch="amd64"
-    [[ "$(uname -m)" == "aarch64" ]] && arch="arm64"
+    if [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]]; then
+      arch="arm64"
+    fi
     local st_url
     st_url="$(curl -fsSL https://api.github.com/repos/syncthing/syncthing/releases/latest 2>/dev/null | "$PYTHON_BIN" -c "import sys,json; d=json.loads(sys.stdin.read()); assets=d.get('assets') or []; print(next((a['browser_download_url'] for a in assets if f'linux-{arch}' in a['name'] and a['name'].endswith('.tar.gz')), ''))" 2>/dev/null || true)"
     if [[ -n "$st_url" ]]; then
@@ -2111,7 +2316,10 @@ start_syncthing_p2p() {
       rm -rf "$st_tgz" "${TMPDIR:-/tmp}/st-extract"
     fi
   fi
-  command -v syncthing >/dev/null 2>&1 || { log_warn "Syncthing binary unavailable"; return 1; }
+  if ! command -v syncthing >/dev/null 2>&1; then
+    log_warn "Syncthing binary unavailable"
+    return 1
+  fi
 
   local st_home="${WORKSPACE_DIR}/.syncthing"
   mkdir -p "$st_home" "${SDNEXT_DIR}/outputs" "${SDNEXT_DIR}/models/Lora"
@@ -2139,25 +2347,24 @@ INOTIFY_PID=""
 IDLE_GUARD_PID=""
 
 start_instant_output_watcher() {
-  (( INSTANT_OUTPUT_SYNC )) || return 0
-  (( DRIVE_READY || PHONE_READY )) || return 0
-  command -v inotifywait >/dev/null 2>&1 || return 0
+  if (( ! INSTANT_OUTPUT_SYNC )); then return 0; fi
+  if (( ! DRIVE_READY && ! PHONE_READY )); then return 0; fi
+  if ! command -v inotifywait >/dev/null 2>&1; then return 0; fi
   mkdir -p "${SDNEXT_DIR}/outputs"
   log_info "Starting real-time inotify output streamer (syncs new images/videos to Drive/Phone within seconds)..."
   (
     while inotifywait -r -q -e close_write,moved_to --format '%w%f' "${SDNEXT_DIR}/outputs" >/dev/null 2>&1; do
-      # Debounce bursts (e.g. batch generation or grids) by waiting 4s before syncing
       sleep 4
-      (( DRIVE_READY )) && drive_push >/dev/null 2>&1 || true
-      (( PHONE_READY )) && phone_push >/dev/null 2>&1 || true
+      if (( DRIVE_READY )); then drive_push >/dev/null 2>&1 || true; fi
+      if (( PHONE_READY )); then phone_push >/dev/null 2>&1 || true; fi
     done
   ) &
   INOTIFY_PID=$!
 }
 
 start_idle_cost_guard() {
-  (( IDLE_SHUTDOWN_MINUTES > 0 )) || return 0
-  [[ "$BACKEND" == "cuda" ]] && command -v nvidia-smi >/dev/null 2>&1 || return 0
+  if (( IDLE_SHUTDOWN_MINUTES <= 0 )); then return 0; fi
+  if [[ "$BACKEND" != "cuda" ]] || ! command -v nvidia-smi >/dev/null 2>&1; then return 0; fi
   log_info "Starting GPU Idle Cost Guard (auto-stops pod after ${IDLE_SHUTDOWN_MINUTES} min of GPU utilization < ${IDLE_GPU_THRESHOLD_PCT}%)..."
   (
     local idle_sec=0
@@ -2172,8 +2379,8 @@ start_idle_cost_guard() {
         if (( idle_sec >= max_sec )); then
           log_warn "GPU utilization <= ${IDLE_GPU_THRESHOLD_PCT}% for ${IDLE_SHUTDOWN_MINUTES} minutes — triggering final backup & RunPod shutdown!"
           notify "IDLE_SHUTDOWN" "GPU idle for ${IDLE_SHUTDOWN_MINUTES}m — backing up & stopping pod ${RUNPOD_POD_ID:-local}"
-          (( DRIVE_READY )) && drive_push || true
-          (( PHONE_READY )) && phone_push || true
+          if (( DRIVE_READY )); then drive_push || true; fi
+          if (( PHONE_READY )); then phone_push || true; fi
           if command -v runpodctl >/dev/null 2>&1 && [[ -n "${RUNPOD_POD_ID:-}" ]]; then
             runpodctl stop pod "$RUNPOD_POD_ID" || true
           elif [[ -n "${RUNPOD_API_KEY:-}" && -n "${RUNPOD_POD_ID:-}" ]]; then
@@ -2194,9 +2401,9 @@ start_idle_cost_guard() {
 # Default Config Seeding, Snapshot & RunPod Start Script
 #-----------------------------------------------------------------------------
 seed_default_config() {
-  (( SEED_DEFAULT_CONFIG )) || return 0
+  if (( ! SEED_DEFAULT_CONFIG )); then return 0; fi
   local cfg="${SDNEXT_DIR}/config.json"
-  [[ ! -f "$cfg" ]] || return 0
+  if [[ -f "$cfg" ]]; then return 0; fi
   log_info "Seeding hardware-tuned default ${cfg} (fast TAESD live previews, organized output paths)..."
   cat >"$cfg" <<'EOF'
 {
@@ -2264,7 +2471,7 @@ EOF
 }
 
 #-----------------------------------------------------------------------------
-# Server Launch, Self-Healing Crash Analyzer & Active Liveness Supervision
+# Server Launch (launch.py), Self-Healing Crash Analyzer & Liveness Supervisor
 #-----------------------------------------------------------------------------
 LAUNCH_ARGS=()
 HEAL_EXTRA_ARGS=()
@@ -2274,21 +2481,38 @@ SYNC_PID=""
 
 build_launch_args() {
   LAUNCH_ARGS=()
+  if [[ "$(id -u)" -eq 0 ]]; then
+    LAUNCH_ARGS+=(-f)
+  fi
   case "$BACKEND" in
     cuda) LAUNCH_ARGS+=(--use-cuda) ;;
     rocm) LAUNCH_ARGS+=(--use-rocm) ;;
   esac
-  (( LISTEN )) && LAUNCH_ARGS+=(--listen --port "$PORT")
-  (( ENABLE_API )) && LAUNCH_ARGS+=(--api --api-log)
-  [[ -n "$GRADIO_AUTH" ]] && LAUNCH_ARGS+=(--gradio-auth "$GRADIO_AUTH")
-  [[ -n "$API_AUTH" ]] && LAUNCH_ARGS+=(--api-auth "$API_AUTH")
+  if (( USE_UV )) && command -v uv >/dev/null 2>&1; then
+    LAUNCH_ARGS+=(--uv)
+  fi
+  if (( ! DO_REINSTALL )); then
+    LAUNCH_ARGS+=(--quick)
+  fi
+  if (( LISTEN )); then
+    LAUNCH_ARGS+=(--listen --port "$PORT")
+  fi
+  if (( ENABLE_API )); then
+    LAUNCH_ARGS+=(--api --api-log)
+  fi
+  if [[ -n "$GRADIO_AUTH" ]]; then
+    LAUNCH_ARGS+=(--auth "$GRADIO_AUTH")
+  fi
+  if [[ -n "$API_AUTH" ]]; then
+    LAUNCH_ARGS+=(--api-auth "$API_AUTH")
+  fi
   if (( LISTEN )) && [[ -z "$GRADIO_AUTH" && -z "$API_AUTH" ]]; then
     log_warn "No GRADIO_AUTH / API_AUTH set — WebUI and REST API are publicly accessible via proxy URL"
   fi
-  if (( ${#AUTO_COMPUTED_VRAM_ARGS[@]} )); then
+  if (( ${#AUTO_COMPUTED_VRAM_ARGS[@]} > 0 )); then
     LAUNCH_ARGS+=("${AUTO_COMPUTED_VRAM_ARGS[@]}")
   fi
-  if (( ${#HEAL_EXTRA_ARGS[@]} )); then
+  if (( ${#HEAL_EXTRA_ARGS[@]} > 0 )); then
     LAUNCH_ARGS+=("${HEAL_EXTRA_ARGS[@]}")
   fi
   if [[ -n "$EXTRA_ARGS" ]]; then
@@ -2314,17 +2538,26 @@ wait_for_http() { # url timeout_s
     sleep 4
   done
   log_error "Timed out waiting for SD.Next after ${timeout}s"
-  [[ -f "${SERVER_LOG:-}" ]] && tail -n 40 "$SERVER_LOG" >&2 || true
+  if [[ -f "${SERVER_LOG:-}" ]]; then
+    tail -n 40 "$SERVER_LOG" >&2 || true
+  fi
   return 1
 }
 
 smoke_test() {
-  (( SMOKE_TEST )) || return 0
-  (( ENABLE_API )) || { log_warn "SMOKE_TEST=1 requires ENABLE_API=1 — skipping"; return 0; }
+  if (( ! SMOKE_TEST )); then return 0; fi
+  if (( ! ENABLE_API )); then
+    log_warn "SMOKE_TEST=1 requires ENABLE_API=1 — skipping"
+    return 0
+  fi
   set_stage "smoke-test"
   local out="${LOG_DIR}/smoke-test.png"
   local -a auth=()
-  [[ -n "$API_AUTH" ]] && auth=(--user "${API_AUTH%%,*}")
+  if [[ -n "$API_AUTH" ]]; then
+    auth=(--user "${API_AUTH%%,*}")
+  elif [[ -n "$GRADIO_AUTH" ]]; then
+    auth=(--user "${GRADIO_AUTH%%,*}")
+  fi
   local resp
   if ! resp="$(curl -fsS -m 600 "${auth[@]}" -H 'Content-Type: application/json' \
     -d '{"prompt":"a futuristic glass data center in the mountains, cinematic lighting","steps":8,"width":512,"height":512,"batch_size":1}' \
@@ -2349,7 +2582,7 @@ PYEOF
 analyze_and_heal_failure() { # crash_count
   local crash_num="$1"
   local log_src="${SERVER_LOG:-${SDNEXT_DIR}/sdnext.log}"
-  [[ -f "$log_src" ]] || return 0
+  if [[ ! -f "$log_src" ]]; then return 0; fi
 
   log_info "Running Self-Healing Crash Analyzer on ${log_src} (crash #${crash_num})..."
   local tail_txt
@@ -2357,8 +2590,8 @@ analyze_and_heal_failure() { # crash_count
 
   # 1. CUDA Out of Memory -> auto-downgrade VRAM flags (--medvram -> --lowvram)
   if printf '%s' "$tail_txt" | grep -qiE "CUDA out of memory|OutOfMemoryError"; then
-    if [[ " ${HEAL_EXTRA_ARGS[*]} " != *" --lowvram "* ]]; then
-      if [[ " ${HEAL_EXTRA_ARGS[*]} " != *" --medvram "* ]]; then
+    if [[ " ${HEAL_EXTRA_ARGS[*]:-} " != *" --lowvram "* ]]; then
+      if [[ " ${HEAL_EXTRA_ARGS[*]:-} " != *" --medvram "* ]]; then
         HEAL_EXTRA_ARGS+=(--medvram)
         log_warn "[SELF-HEAL] Detected CUDA OutOfMemoryError -> adding '--medvram' for next restart"
       else
@@ -2377,7 +2610,14 @@ analyze_and_heal_failure() { # crash_count
 
   # 3. Broken Extension Crash -> detect offending extension in traceback and quarantine
   local bad_ext
-  bad_ext="$(printf '%s' "$tail_txt" | grep -oP "${SDNEXT_DIR}/extensions/\K[^/]+" | tail -n1 || true)"
+  bad_ext="$("$PYTHON_BIN" - "$SDNEXT_DIR" "$tail_txt" <<'PYEOF'
+import sys, re
+sd_dir, txt = sys.argv[1], sys.argv[2]
+pat = re.compile(re.escape(sd_dir + "/extensions/") + r"([^/\s\"']+)")
+matches = pat.findall(txt)
+print(matches[-1] if matches else "")
+PYEOF
+)"
   if [[ -n "$bad_ext" && -d "${SDNEXT_DIR}/extensions/${bad_ext}" ]]; then
     mkdir -p "${SDNEXT_DIR}/extensions-disabled"
     log_warn "[SELF-HEAL] Detected crash referencing extension '${bad_ext}' -> quarantining to extensions-disabled/${bad_ext}"
@@ -2395,7 +2635,7 @@ analyze_and_heal_failure() { # crash_count
     nvidia-smi 2>/dev/null || true
     echo "--- Disk Status ---"
     df -h "$WORKSPACE_DIR" 2>/dev/null || true
-    echo "--- Last 100 lines of Server Log ---"
+    echo "--- Last 120 lines of Server Log ---"
     printf '%s\n' "$tail_txt"
   } >"$diag_txt"
   tar -czf "$bundle" -C "$LOG_DIR" "$(basename "$diag_txt")" "$(basename "$LOG_FILE")" "$(basename "$JSON_LOG_FILE")" 2>/dev/null || true
@@ -2404,7 +2644,9 @@ analyze_and_heal_failure() { # crash_count
   fi
   if (( PHONE_READY )) && [[ -f "$bundle" ]]; then
     local target_root="${PHONE_REMOTE_NAME}:${PHONE_ROOT}"
-    [[ "$PHONE_PROTOCOL" == "webdav" ]] && target_root="${PHONE_REMOTE_NAME}:"
+    if [[ "$PHONE_PROTOCOL" == "webdav" ]]; then
+      target_root="${PHONE_REMOTE_NAME}:"
+    fi
     _phone_rclone copyto --timeout 30s "$bundle" "${target_root}/logs/$(basename "$bundle")" 2>/dev/null || true
   fi
 }
@@ -2416,15 +2658,18 @@ start_server_child() {
   pushd "$SDNEXT_DIR" >/dev/null
   # shellcheck disable=SC1091
   source "${VENV_DIR}/bin/activate"
+  if [[ -d "${VENV_DIR}/lib" ]]; then
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${VENV_DIR}/lib"
+  fi
   export HF_HOME="${WORKSPACE_DIR}/.cache/huggingface"
   export TORCH_HOME="${WORKSPACE_DIR}/.cache/torch"
   export PYTHONUNBUFFERED=1
   mkdir -p "$HF_HOME" "$TORCH_HOME"
-  "$VENV_PY" webui.py "${LAUNCH_ARGS[@]}" >>"$SERVER_LOG" 2>&1 &
+  "$VENV_PY" launch.py "${LAUNCH_ARGS[@]}" >>"$SERVER_LOG" 2>&1 &
   SERVER_PID=$!
   echo "$SERVER_PID" >"${LOG_DIR}/sdnext-server.pid"
   popd >/dev/null
-  log_info "Launched SD.Next server PID ${SERVER_PID} (log: ${SERVER_LOG})"
+  log_info "Launched SD.Next (launch.py) PID ${SERVER_PID} (log: ${SERVER_LOG})"
 }
 
 stop_server_child() {
@@ -2464,7 +2709,6 @@ launch_supervised() {
         smoke_test
         first_start=0
       fi
-      # Active runtime monitoring loop
       set +E
       while kill -0 "$SERVER_PID" 2>/dev/null; do
         sleep "$RUNTIME_HEALTH_INTERVAL"
@@ -2487,7 +2731,9 @@ launch_supervised() {
     log_warn "SD.Next exited (rc=${rc}) — restart #${restarts} in ${backoff}s"
     sleep "$backoff"
     backoff=$(( backoff * 2 ))
-    (( backoff > SUPERVISE_MAX_BACKOFF )) && backoff=$SUPERVISE_MAX_BACKOFF
+    if (( backoff > SUPERVISE_MAX_BACKOFF )); then
+      backoff=$SUPERVISE_MAX_BACKOFF
+    fi
   done
 }
 
@@ -2511,11 +2757,14 @@ launch_foreground() {
   pushd "$SDNEXT_DIR" >/dev/null
   # shellcheck disable=SC1091
   source "${VENV_DIR}/bin/activate"
+  if [[ -d "${VENV_DIR}/lib" ]]; then
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${VENV_DIR}/lib"
+  fi
   export HF_HOME="${WORKSPACE_DIR}/.cache/huggingface"
   export TORCH_HOME="${WORKSPACE_DIR}/.cache/torch"
   export PYTHONUNBUFFERED=1
   mkdir -p "$HF_HOME" "$TORCH_HOME"
-  "$VENV_PY" webui.py "${LAUNCH_ARGS[@]}" 2>&1 | tee -a "$SERVER_LOG"
+  "$VENV_PY" launch.py "${LAUNCH_ARGS[@]}" 2>&1 | tee -a "$SERVER_LOG"
   popd >/dev/null || true
 }
 
@@ -2525,7 +2774,7 @@ launch_server() {
     return 0
   fi
   build_launch_args
-  log_info "Final webui.py launch args: ${LAUNCH_ARGS[*]}"
+  log_info "Final launch.py args: ${LAUNCH_ARGS[*]}"
   case "$RUN_MODE" in
     supervise)  launch_supervised ;;
     background) launch_background ;;
@@ -2546,14 +2795,16 @@ print_summary() {
     echo " Install Dir  : ${SDNEXT_DIR}"
     echo " Git Commit   : $(git -C "$SDNEXT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
     echo " Detected GPU : ${DETECTED_GPU_NAME} (${VRAM_MB} MB VRAM)"
-    echo " Run Mode     : ${RUN_MODE}${IDLE_SHUTDOWN_MINUTES:+ (idle cost guard: ${IDLE_SHUTDOWN_MINUTES}m)}"
+    echo " Run Mode     : ${RUN_MODE} (idle cost guard: ${IDLE_SHUTDOWN_MINUTES}m)"
     echo " Local UI     : ${url}"
     if [[ -n "${RUNPOD_POD_ID:-}" ]]; then
       echo " Public UI    : https://${RUNPOD_POD_ID}-${PORT}.proxy.runpod.net"
     fi
     if (( POD_WEBDAV_ENABLED )); then
       echo " Phone WebDAV : port ${POD_WEBDAV_PORT} (user=${POD_WEBDAV_USER})"
-      [[ -n "${RUNPOD_POD_ID:-}" ]] && echo " WebDAV Proxy : https://${RUNPOD_POD_ID}-${POD_WEBDAV_PORT}.proxy.runpod.net"
+      if [[ -n "${RUNPOD_POD_ID:-}" ]]; then
+        echo " WebDAV Proxy : https://${RUNPOD_POD_ID}-${POD_WEBDAV_PORT}.proxy.runpod.net"
+      fi
     fi
     echo " Deploy Log   : ${LOG_FILE}"
     echo " JSONL Log    : ${JSON_LOG_FILE}"
@@ -2588,10 +2839,9 @@ print_plan() {
   log_info "Resource Pack    : enabled=${DOWNLOAD_RESOURCE_PACK} (${#UTILITY_RESOURCE_PACK[@]} utility models: 4x-UltraSharp, 4x-AnimeSharp, YOLOv8 face/hand/person, EasyNegative)"
   log_info "Model Profile    : ${MODEL_PROFILE} (~$(catalog_total_gb) GB)"
   local entry id kind size flags note
-  local IFS='|'
   for entry in "${MODEL_CATALOG[@]}"; do
-    read -r id kind _ _ _ size flags note <<< "$entry"
-    model_in_active_profile "$id" || continue
+    IFS='|' read -r id kind _ _ _ size flags note <<< "$entry"
+    if ! model_in_active_profile "$id"; then continue; fi
     log_info "  - ${id}: ~${size} GB [${flags:-open}] ${note}"
   done
   log_info "Google Drive     : enabled=${DRIVE_ENABLED} remote=${DRIVE_REMOTE}:${DRIVE_ROOT} mode=${DRIVE_MOUNT_MODE}"
@@ -2657,9 +2907,12 @@ main() {
     exit 0
   fi
 
-  exec 9>"${WORKSPACE_DIR}/.deploy-sdnext.lock"
-  flock -n 9 || die 1 "Another deploy-sdnext.sh instance is already running (lock: ${WORKSPACE_DIR}/.deploy-sdnext.lock)"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"${WORKSPACE_DIR}/.deploy-sdnext.lock"
+    flock -n 9 || die 1 "Another deploy-sdnext.sh instance is already running (lock: ${WORKSPACE_DIR}/.deploy-sdnext.lock)"
+  fi
 
+  bootstrap_runpod_services
   preflight
 
   if (( DRY_RUN )); then
@@ -2674,9 +2927,9 @@ main() {
   start_pod_webdav_server
   start_syncthing_p2p
   sync_repo
+  sync_extensions
   setup_venv
   run_installer
-  sync_extensions
   drive_pull
   phone_pull
   seed_default_config
