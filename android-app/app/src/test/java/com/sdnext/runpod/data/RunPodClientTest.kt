@@ -1,0 +1,89 @@
+package com.sdnext.runpod.data
+
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class RunPodClientTest {
+
+    private lateinit var server: MockWebServer
+    private lateinit var client: RunPodClient
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        client = RunPodClient(baseUrl = server.url("/graphql").toString())
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun `rankGpuTypes prioritizes RTX 4090 and filters price and stock`() {
+        val raw = """
+            [
+              {"id":"NVIDIA RTX A5000","displayName":"RTX A5000","memoryInGb":24,"secureCloud":true,"communityCloud":true,"securePrice":0.44,"communityPrice":0.29,"lowestPrice":{"stockStatus":"High"}},
+              {"id":"NVIDIA GeForce RTX 4090","displayName":"RTX 4090","memoryInGb":24,"secureCloud":true,"communityCloud":true,"securePrice":0.69,"communityPrice":0.49,"lowestPrice":{"stockStatus":"Medium"}},
+              {"id":"NVIDIA H100 80GB HBM3","displayName":"H100","memoryInGb":80,"secureCloud":true,"communityCloud":false,"securePrice":3.99,"communityPrice":null,"lowestPrice":{"stockStatus":"High"}},
+              {"id":"NVIDIA RTX A4000","displayName":"RTX A4000","memoryInGb":16,"secureCloud":true,"communityCloud":true,"securePrice":0.25,"communityPrice":0.17,"lowestPrice":{"stockStatus":"High"}},
+              {"id":"NVIDIA L40S","displayName":"L40S","memoryInGb":48,"secureCloud":true,"communityCloud":false,"securePrice":0.99,"communityPrice":null,"lowestPrice":{"stockStatus":"Out of stock"}}
+            ]
+        """.trimIndent()
+        val arr = Json.parseToJsonElement(raw).jsonArray
+        val ranked = client.rankGpuTypes(arr, minVramGb = 24, maxPriceUsd = 2.50, cloudType = "ALL")
+
+        assertEquals(2, ranked.size)
+        assertEquals("NVIDIA GeForce RTX 4090", ranked[0].id)
+        assertEquals(0.49, ranked[0].pricePerHr, 0.001)
+        assertEquals("COMMUNITY", ranked[0].cloudType)
+        assertEquals("NVIDIA RTX A5000", ranked[1].id)
+    }
+
+    @Test
+    fun `createPod injects deploy-sdnext script and WebDAV env`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"data":{"podFindAndDeployOnDemand":{"id":"pod123xyz","name":"sdnext-webui"}}}""")
+        )
+        val cfg = AppConfig(
+            runpodApiKey = "rp_test",
+            hfToken = "hf_secret",
+            webdavEnabled = true,
+            webdavPass = "davpass99",
+            idleShutdownMinutes = 45
+        )
+        val gpu = GpuCandidate("NVIDIA GeForce RTX 4090", "RTX 4090", 24, 0.59, "COMMUNITY", "High")
+        val res = client.createPod(cfg, gpu)
+
+        assertTrue(res.isSuccess)
+        assertEquals("pod123xyz", res.getOrNull())
+
+        val recorded = server.takeRequest()
+        val reqBody = recorded.body.readUtf8()
+        assertTrue(reqBody.contains("deploy-sdnext.sh"))
+        assertTrue(reqBody.contains("POD_WEBDAV_ENABLED"))
+        assertTrue(reqBody.contains("davpass99"))
+        assertTrue(reqBody.contains("7860/http,7861/http,22/tcp"))
+    }
+
+    @Test
+    fun `probeWebUi distinguishes booting 502 from ready 200`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(502))
+        server.enqueue(MockResponse().setResponseCode(200))
+
+        val url = server.url("/").toString()
+        assertEquals(WebUiProbeState.BOOTING, client.probeWebUi(url))
+        assertEquals(WebUiProbeState.READY, client.probeWebUi(url))
+    }
+}
