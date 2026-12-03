@@ -1,10 +1,10 @@
-# SD.Next RunPod Automated Deployment Suite (`v3.2.0`)
+# SD.Next RunPod Automated Deployment Suite (`v3.3.0`)
 
-End-to-end automated deployment, **Front-End RunPod GPU Selector & Provisioner**, **Google Drive** & **Direct Phone Storage (Android/iOS)** integration, **2026 Model & Extension Suite**, **Real-Time Output Streamer**, **GPU Idle Cost Guard**, and **Self-Healing Supervisor** for [SD.Next (`vladmandic/sdnext`)](https://github.com/vladmandic/sdnext).
+End-to-end automated deployment, **Front-End RunPod GPU Selector & Provisioner**, **Android (Termux + Native Linux Terminal) Control & Storage (`--phone-init`)**, **Google Drive** & **Direct Phone Storage (Android/iOS)** integration, **2026 Model & Extension Suite**, **Real-Time Output Streamer**, **GPU Idle Cost Guard**, and **Self-Healing Supervisor** for [SD.Next (`vladmandic/sdnext`)](https://github.com/vladmandic/sdnext).
 
 ---
 
-## What's New & Fixed in `v3.2.0`
+## What's New & Fixed in `v3.3.0` / `v3.2.0`
 
 1. **Upstream `vladmandic/sdnext` `launch.py` & `installer.py` Pipeline Alignment**:
    - Uses SD.Next's actual entrypoint (`launch.py`) and invokes its full installer workflow (`install_gradio`, `check_torch`, `check_onnx`, `check_transformers`, `check_diffusers`, `install_requirements`, `install_submodules`, `install_extensions`, `update_state`) with native `--uv` acceleration and `--quick` subsequent restarts.
@@ -115,15 +115,26 @@ export HF_TOKEN="hf_your_token"
 
 Run `./deploy-sdnext.sh --phone-setup-guide` anytime for full details.
 
-1. **Pull Models/Inputs from Phone & Push Outputs to Phone (`--phone-host`)**:
+1. **One-Command Android Setup (`--phone-init`)**:
+   - Run `./deploy-sdnext.sh --phone-init` inside **Termux** (or Android's Native Linux Terminal) to automatically install `openssh`/`rclone`/`python`/`termux-tools`, request `/sdcard` permission, create `/sdcard/SDNext/*`, acquire `termux-wake-lock`, generate an Ed25519 SSH key (`PHONE_KEY_B64`), start `sshd` on port `8022`, and save `~/sdnext-workspace/phone-env.sh` ready for `--wizard` or `--provision`.
+2. **Pull Models/Inputs from Phone & Push Outputs to Phone (`--phone-host`)**:
    - Install **Tailscale** on your phone (note its `100.x.y.z` IP) and start an SFTP/WebDAV server (**Termux `sshd`** or **Material Files** on Android; **Secure ShellFish** or **FE File Explorer** on iOS).
    - Run:
      ```bash
      TAILSCALE_AUTH_KEY="tskey-auth-xxxx" PHONE_PASS="your-pass" \
      /workspace/deploy-sdnext.sh --phone-host 100.x.y.z --phone-port 8022 --phone-user u0_a245 --phone-path /sdcard/SDNext
      ```
-2. **Mount the Pod as a Drive on Your Phone (`--phone-webdav`)**:
+3. **Mount the Pod as a Drive on Your Phone (`--phone-webdav`)**:
    - Run `/workspace/deploy-sdnext.sh --phone-webdav` (or set `POD_WEBDAV_ENABLED=1`).
    - Connect iOS **Files** (*Connect to Server*) or Android **Material Files** to `https://<pod-id>-7861.proxy.runpod.net`.
-3. **Peer-to-Peer Syncthing (`SYNCTHING_ENABLED=1`)**:
+4. **Peer-to-Peer Syncthing (`SYNCTHING_ENABLED=1`)**:
    - Set `SYNCTHING_ENABLED=1` and `SYNCTHING_PHONE_ID="YOUR-56-CHAR-DEVICE-ID"` to pair automatically with **Syncthing-Fork** (Android) or **Möbius Sync** (iOS).
+
+### Termux vs. Android Native Linux Terminal (AVF)
+
+| Use Case | Termux | Android Native Terminal (Android 15/16+ VM) |
+| :--- | :--- | :--- |
+| **Control & provision RunPod (`--wizard` / `--provision`)** | **Best** — instant start, low RAM, auto-installs deps via `pkg` | Works well (Debian `aarch64` VM) |
+| **Phone Storage SFTP Sync (`--phone-init` + Tailscale)** | **Best** — full `/sdcard/SDNext` access, `termux-wake-lock`, shares Android Tailscale IP | Behind AVF NAT; requires `tailscaled` inside VM or `--phone-webdav` / Syncthing |
+| **Local On-Device Inference (no GPU)** | Requires `proot-distro` Debian (Bionic libc lacks PyTorch wheels); CPU-only (`--backend cpu`) | Debian `glibc` works natively for CPU installs (`--backend cpu`), though mobile ARM CPU is very slow for diffusion |
+

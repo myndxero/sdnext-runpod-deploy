@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 ###############################################################################
-# deploy-sdnext.sh — v3.2.0 (2026 Production Edition)
+# deploy-sdnext.sh — v3.3.1 (2026 Production Edition)
 #
 # End-to-end automated deployment, front-end GPU provisioning, Google Drive &
-# Phone Storage integration, multi-resource downloader, real-time output
-# streamer, GPU idle cost guard, and self-healing supervisor for SD.Next
-# (vladmandic/sdnext) on RunPod or any Ubuntu/Debian GPU host.
+# Phone Storage integration, Android (Termux + Native Linux Terminal) support,
+# multi-resource downloader, real-time output streamer, GPU idle cost guard,
+# and self-healing supervisor for SD.Next (vladmandic/sdnext) on RunPod or
+# any Ubuntu/Debian GPU host.
 #
 # =============================================================================
 # MODES OF OPERATION
 # =============================================================================
-# 1. FRONT-END GPU SELECTOR & POD PROVISIONER (Run from your laptop / local PC)
+# 1. FRONT-END GPU SELECTOR & POD PROVISIONER (Run from your laptop / Android)
 #    Queries the RunPod GraphQL API for live GPU availability & pricing, ranks
 #    GPUs against your requested model profile / VRAM tier, provisions a Pod,
 #    injects all environment variables (including your base64 rclone config,
@@ -20,6 +21,7 @@
 #      ./deploy-sdnext.sh --provision --gpu-tier 24gb --cloud SECURE
 #      ./deploy-sdnext.sh --wizard        # interactive front-end TUI wizard
 #      ./deploy-sdnext.sh --list-gpus     # live GPU availability & price table
+#      ./deploy-sdnext.sh --phone-init    # one-command Android Termux/VM setup
 #
 # 2. IN-POD AUTOMATED DEPLOYMENT & SELF-HEALING SUPERVISOR (Runs inside RunPod)
 #    RunPod SSH/Env bootstrap -> Preflight checks -> System deps (aria2, ffmpeg,
@@ -59,13 +61,23 @@
 set -Euo pipefail
 IFS=$' \t\n'
 
-SCRIPT_VERSION="3.2.0"
+SCRIPT_VERSION="3.3.1"
 
 # Source RunPod container environment variables if present (when invoked via SSH/cron)
 if [[ -f /etc/rp_environment ]]; then
   # shellcheck disable=SC1091
   source /etc/rp_environment 2>/dev/null || true
 fi
+
+# Track explicit user overrides before applying defaults
+_WORKSPACE_WAS_SET=0
+if [[ -n "${WORKSPACE_DIR:-}" ]]; then _WORKSPACE_WAS_SET=1; fi
+_USE_UV_WAS_SET=0
+if [[ -n "${USE_UV:-}" ]]; then _USE_UV_WAS_SET=1; fi
+_USE_TCMALLOC_WAS_SET=0
+if [[ -n "${USE_TCMALLOC:-}" ]]; then _USE_TCMALLOC_WAS_SET=1; fi
+_HF_TRANSFER_WAS_SET=0
+if [[ -n "${HF_HUB_ENABLE_HF_TRANSFER:-}" ]]; then _HF_TRANSFER_WAS_SET=1; fi
 
 #-----------------------------------------------------------------------------
 # Configuration (all overridable via environment variables or CLI flags)
@@ -166,6 +178,7 @@ fi
 : "${SYNCTHING_PHONE_ID:=}"                      # 56-char Syncthing Device ID of your phone
 : "${SYNCTHING_GUI_PORT:=8384}"
 : "${PHONE_SETUP_GUIDE_ONLY:=0}"
+: "${PHONE_INIT_ONLY:=0}"
 : "${PHONE_PULL_ONLY:=0}"
 : "${PHONE_PUSH_ONLY:=0}"
 
@@ -260,7 +273,7 @@ usage() {
   cat <<'EOF'
 Usage: deploy-sdnext.sh [options]
 
-Front-End GPU Selection & RunPod Provisioning (run from laptop or control node):
+Front-End GPU Selection & RunPod Provisioning (run from laptop, Android, or control node):
   --wizard                 Interactive TUI wizard (select GPU, profile, Drive & Phone sync)
   --list-gpus              Query RunPod API for live GPU availability/pricing and exit
   --provision              Auto-select optimal available GPU on RunPod and deploy pod
@@ -280,6 +293,7 @@ In-Pod Installation & Lifecycle:
   --no-resource-pack       Skip the utility resource pack (upscalers, YOLOv8 detailers, embeddings)
   --model-profile P        minimal | core (default) | flux | video | full
   --lora-urls "U1 U2"      Extra LoRA URLs or civitai://VERSION_IDs to download
+  --backend TYPE           cuda (default) | rocm | cpu
   --supervise              Restart server automatically on crash with self-healing (default)
   --background, -b         Single run in background, health-check, then exit
   --foreground             Single run in foreground (no auto-restart)
@@ -288,7 +302,7 @@ In-Pod Installation & Lifecycle:
   --extra-args "..."       Extra CLI args appended to launch.py
   --smoke-test             Generate a test image via REST API after first start
   --dry-run                Print full execution plan and exit without changes
-  --workspace DIR          Workspace root (default: /workspace)
+  --workspace DIR          Workspace root (default: /workspace, or ~/sdnext-workspace on Android)
   --branch NAME            SD.Next git branch (default: master)
 
 Google Drive Integration:
@@ -299,6 +313,7 @@ Google Drive Integration:
   --drive-push             Run one-shot backup to Google Drive and exit
 
 Phone Storage Integration (Android & iOS):
+  --phone-init             One-command Android setup (Termux/VM sshd + storage + Ed25519 key + wake-lock)
   --phone-setup-guide      Print step-by-step Android & iOS phone storage setup guide and exit
   --phone-host IP          Enable phone storage sync at IP (Tailscale 100.x.y.z or LAN IP)
   --phone-port PORT        Phone server port (default: 8022 for Termux SFTP, 8080 for WebDAV)
@@ -334,6 +349,7 @@ while [[ $# -gt 0 ]]; do
     --no-resource-pack)   DOWNLOAD_RESOURCE_PACK=0; shift ;;
     --model-profile)      MODEL_PROFILE="$2"; shift 2 ;;
     --lora-urls)          LORA_URLS="$2"; shift 2 ;;
+    --backend)            BACKEND="$2"; shift 2 ;;
     --supervise)          RUN_MODE=supervise; shift ;;
     --background|-b)      RUN_MODE=background; shift ;;
     --foreground)         RUN_MODE=foreground; shift ;;
@@ -343,6 +359,7 @@ while [[ $# -gt 0 ]]; do
     --drive-mode)         DRIVE_MOUNT_MODE="$2"; shift 2 ;;
     --drive-pull)         DRIVE_PULL_ONLY=1; shift ;;
     --drive-push)         DRIVE_PUSH_ONLY=1; shift ;;
+    --phone-init)         PHONE_INIT_ONLY=1; shift ;;
     --phone-setup-guide)  PHONE_SETUP_GUIDE_ONLY=1; shift ;;
     --phone-host)         PHONE_ENABLED=1; PHONE_HOST="$2"; shift 2 ;;
     --phone-port)         PHONE_PORT="$2"; shift 2 ;;
@@ -356,7 +373,7 @@ while [[ $# -gt 0 ]]; do
     --extra-args)         EXTRA_ARGS="$2"; shift 2 ;;
     --dry-run)            DRY_RUN=1; shift ;;
     --smoke-test)         SMOKE_TEST=1; shift ;;
-    --workspace)          WORKSPACE_DIR="$2"; SDNEXT_DIR="${WORKSPACE_DIR}/sdnext"; LOG_DIR="${WORKSPACE_DIR}/logs"; DRIVE_PUSH_LOCK="${WORKSPACE_DIR}/.drive-push.lock"; PHONE_PUSH_LOCK="${WORKSPACE_DIR}/.phone-push.lock"; shift 2 ;;
+    --workspace)          _WORKSPACE_WAS_SET=1; WORKSPACE_DIR="$2"; SDNEXT_DIR="${WORKSPACE_DIR}/sdnext"; LOG_DIR="${WORKSPACE_DIR}/logs"; DRIVE_PUSH_LOCK="${WORKSPACE_DIR}/.drive-push.lock"; PHONE_PUSH_LOCK="${WORKSPACE_DIR}/.phone-push.lock"; shift 2 ;;
     --branch)             SDNEXT_BRANCH="$2"; shift 2 ;;
     -h|--help)            usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -364,14 +381,70 @@ while [[ $# -gt 0 ]]; do
 done
 
 #-----------------------------------------------------------------------------
+# Platform Detection (RunPod / Linux / macOS / Android Termux / Native VM)
+#-----------------------------------------------------------------------------
+IS_TERMUX=0
+IS_PROOT=0
+IS_ANDROID_VM=0
+IS_ANDROID=0
+PLATFORM_LABEL="linux"
+
+detect_platform() {
+  if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *"/com.termux/"* ]]; then
+    IS_TERMUX=1
+    PLATFORM_LABEL="android-termux"
+  elif [[ -n "${PROOT_TMP_DIR:-}" ]] || grep -qE '/proot|/libproot' /proc/self/maps 2>/dev/null; then
+    IS_PROOT=1
+    PLATFORM_LABEL="android-proot"
+  elif [[ "$(uname -m 2>/dev/null || true)" == "aarch64" || "$(uname -m 2>/dev/null || true)" == "arm64" ]]; then
+    if [[ -d /mnt/shared || -f /etc/systemd/system/ttyd.service || "$(id -un 2>/dev/null || true)" == "droid" ]] \
+       || grep -qiE 'crosvm|avf' /sys/class/dmi/id/* 2>/dev/null; then
+      IS_ANDROID_VM=1
+      PLATFORM_LABEL="android-native-vm"
+    fi
+  fi
+  IS_ANDROID=$(( IS_TERMUX || IS_PROOT || IS_ANDROID_VM ))
+  if [[ -n "${RUNPOD_POD_ID:-}" ]]; then
+    PLATFORM_LABEL="runpod"
+  elif [[ "$(uname -s 2>/dev/null || true)" == "Darwin" ]]; then
+    PLATFORM_LABEL="macos"
+  fi
+
+  if (( IS_TERMUX )); then
+    if (( ! _USE_UV_WAS_SET )) && ! command -v uv >/dev/null 2>&1; then
+      USE_UV=0
+    fi
+    if (( ! _USE_TCMALLOC_WAS_SET )); then
+      USE_TCMALLOC=0
+    fi
+    if (( ! _HF_TRANSFER_WAS_SET )); then
+      HF_HUB_ENABLE_HF_TRANSFER=0
+    fi
+  fi
+}
+detect_platform
+
+#-----------------------------------------------------------------------------
 # Workspace Path Resolution & Structured Logging (ANSI + Log + JSONL)
 #-----------------------------------------------------------------------------
-if ! mkdir -p "$LOG_DIR" 2>/dev/null; then
-  WORKSPACE_DIR="${TMPDIR:-/tmp}/sdnext-workspace"
+_set_workspace_paths() {
+  WORKSPACE_DIR="$1"
   SDNEXT_DIR="${WORKSPACE_DIR}/sdnext"
   LOG_DIR="${WORKSPACE_DIR}/logs"
   DRIVE_PUSH_LOCK="${WORKSPACE_DIR}/.drive-push.lock"
   PHONE_PUSH_LOCK="${WORKSPACE_DIR}/.phone-push.lock"
+}
+
+if (( ! _WORKSPACE_WAS_SET && IS_ANDROID )) && [[ -n "${HOME:-}" && -w "${HOME}" ]]; then
+  _set_workspace_paths "${HOME}/sdnext-workspace"
+fi
+
+if ! mkdir -p "$LOG_DIR" 2>/dev/null; then
+  if [[ -n "${HOME:-}" && -w "${HOME}" ]]; then
+    _set_workspace_paths "${HOME}/sdnext-workspace"
+  else
+    _set_workspace_paths "${TMPDIR:-/tmp}/sdnext-workspace"
+  fi
   mkdir -p "$LOG_DIR"
 fi
 
@@ -443,6 +516,14 @@ notify() { # status detail...
 die() { # exit_code message...
   local code="$1"; shift
   log_error "$@"
+  if [[ -f "${SDNEXT_DIR:-}/sdnext.log" ]]; then
+    echo "--- Tail of ${SDNEXT_DIR}/sdnext.log ---" >&2
+    tail -n 30 "${SDNEXT_DIR}/sdnext.log" >&2 || true
+  fi
+  if [[ -f "${LOG_FILE:-}" ]]; then
+    echo "--- Tail of ${LOG_FILE} ---" >&2
+    tail -n 20 "${LOG_FILE}" >&2 || true
+  fi
   notify "FAILED" "$* (rc=${code}, stage=${CURRENT_STAGE})"
   if declare -F drive_export_logs >/dev/null 2>&1; then
     drive_export_logs || true
@@ -627,6 +708,21 @@ bootstrap_runpod_services() {
 #-----------------------------------------------------------------------------
 # Front-End RunPod GPU Selection, Live Pricing & Pod Provisioning
 #-----------------------------------------------------------------------------
+ensure_control_deps() {
+  if (( IS_TERMUX )) && command -v pkg >/dev/null 2>&1; then
+    local -a need=()
+    if ! command -v curl >/dev/null 2>&1; then need+=(curl); fi
+    if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then need+=(python); fi
+    if (( ${#need[@]} > 0 )); then
+      log_info "Installing Termux control-node prerequisites: ${need[*]}"
+      pkg update -y >/dev/null 2>&1 || true
+      pkg install -y "${need[@]}" || die 3 "Failed to install Termux prerequisites: ${need[*]}"
+    fi
+  fi
+  require_cmd curl
+  require_cmd "$PYTHON_BIN"
+}
+
 runpod_graphql() { # query_json
   local payload="$1"
   if [[ -z "${RUNPOD_API_KEY:-}" ]]; then
@@ -651,6 +747,7 @@ fetch_runpod_gpus_json() {
 }
 
 list_and_rank_runpod_gpus() { # mode: table | select
+  ensure_control_deps
   local mode="${1:-table}"
   set_stage "gpu-selector"
   local target_vram
@@ -769,6 +866,7 @@ PYEOF
 }
 
 provision_runpod_pod() {
+  ensure_control_deps
   set_stage "provision"
   local selection
   selection="$(list_and_rank_runpod_gpus select)" \
@@ -784,14 +882,15 @@ provision_runpod_pod() {
   fi
 
   local payload
-  payload="$("$PYTHON_BIN" - "$gpu_id" "$gpu_cloud" "$POD_NAME" "$POD_IMAGE" "$POD_VOLUME_GB" "$POD_CONTAINER_DISK_GB" "$PORT" "$MODEL_PROFILE" "$DRIVE_ENABLED" "$DRIVE_REMOTE" "$DRIVE_ROOT" "${RCLONE_CONFIG_B64:-}" "${HF_TOKEN:-}" "${CIVITAI_TOKEN:-}" "${GRADIO_AUTH:-}" "${API_AUTH:-}" "${WEBHOOK_URL:-}" "${NETWORK_VOLUME_ID:-}" "${DATACENTER_ID:-}" "$DEPLOY_SCRIPT_URL" "$PHONE_ENABLED" "$PHONE_PROTOCOL" "$PHONE_HOST" "$PHONE_PORT" "$PHONE_USER" "$PHONE_PASS" "$PHONE_ROOT" "$TAILSCALE_AUTH_KEY" "$POD_WEBDAV_ENABLED" "$IDLE_SHUTDOWN_MINUTES" <<'PYEOF'
+  payload="$("$PYTHON_BIN" - "$gpu_id" "$gpu_cloud" "$POD_NAME" "$POD_IMAGE" "$POD_VOLUME_GB" "$POD_CONTAINER_DISK_GB" "$PORT" "$MODEL_PROFILE" "$DRIVE_ENABLED" "$DRIVE_REMOTE" "$DRIVE_ROOT" "${RCLONE_CONFIG_B64:-}" "${HF_TOKEN:-}" "${CIVITAI_TOKEN:-}" "${GRADIO_AUTH:-}" "${API_AUTH:-}" "${WEBHOOK_URL:-}" "${NETWORK_VOLUME_ID:-}" "${DATACENTER_ID:-}" "$DEPLOY_SCRIPT_URL" "$PHONE_ENABLED" "$PHONE_PROTOCOL" "$PHONE_HOST" "$PHONE_PORT" "$PHONE_USER" "$PHONE_PASS" "${PHONE_KEY_B64:-}" "$PHONE_ROOT" "$TAILSCALE_AUTH_KEY" "$POD_WEBDAV_ENABLED" "$SYNCTHING_ENABLED" "${SYNCTHING_PHONE_ID:-}" "$IDLE_SHUTDOWN_MINUTES" <<'PYEOF'
 import sys, json
 
 (gpu_id, cloud_type, pod_name, image_name, vol_gb, disk_gb, port,
  model_profile, drive_enabled, drive_remote, drive_root, rclone_b64,
  hf_token, civitai_token, gradio_auth, api_auth, webhook_url,
  net_vol_id, dc_id, script_url, phone_enabled, phone_proto, phone_host,
- phone_port, phone_user, phone_pass, phone_root, ts_key, pod_webdav, idle_min) = sys.argv[1:31]
+ phone_port, phone_user, phone_pass, phone_key_b64, phone_root, ts_key,
+ pod_webdav, syncthing_enabled, syncthing_phone_id, idle_min) = sys.argv[1:34]
 
 env_list = [
     {"key": "PORT", "value": str(port)},
@@ -804,6 +903,7 @@ env_list = [
     {"key": "PHONE_PORT", "value": str(phone_port)},
     {"key": "PHONE_ROOT", "value": phone_root},
     {"key": "POD_WEBDAV_ENABLED", "value": str(pod_webdav)},
+    {"key": "SYNCTHING_ENABLED", "value": str(syncthing_enabled)},
     {"key": "IDLE_SHUTDOWN_MINUTES", "value": str(idle_min)},
 ]
 for k, v in [
@@ -816,7 +916,9 @@ for k, v in [
     ("PHONE_HOST", phone_host),
     ("PHONE_USER", phone_user),
     ("PHONE_PASS", phone_pass),
+    ("PHONE_KEY_B64", phone_key_b64),
     ("TAILSCALE_AUTH_KEY", ts_key),
+    ("SYNCTHING_PHONE_ID", syncthing_phone_id),
 ]:
     if v:
         env_list.append({"key": k, "value": v})
@@ -878,11 +980,23 @@ PYEOF
 }
 
 run_interactive_wizard() {
+  ensure_control_deps
   set_stage "wizard"
+  if [[ -f "${WORKSPACE_DIR}/phone-env.sh" && -z "$PHONE_HOST" ]]; then
+    # shellcheck disable=SC1090
+    source "${WORKSPACE_DIR}/phone-env.sh" 2>/dev/null || true
+  fi
+  local default_mode=2
+  if (( IS_ANDROID )); then
+    default_mode=1
+  fi
+
   echo "=================================================================="
   echo " SD.Next RunPod Front-End Provisioning & Deployment Wizard (v${SCRIPT_VERSION})"
+  echo " Platform: ${PLATFORM_LABEL}"
   echo "=================================================================="
-  read -r -p "1) Where are we running? [1=Provision new RunPod Pod from here, 2=Deploy inside current machine/Pod] (default 2): " mode_choice
+  read -r -p "1) Where are we running? [1=Provision new RunPod Pod from here, 2=Deploy inside current machine/Pod] (default ${default_mode}): " mode_choice
+  mode_choice="${mode_choice:-$default_mode}"
   read -r -p "2) Select Model Profile [minimal | core | flux | video | full] (default ${MODEL_PROFILE}): " prof_choice
   if [[ -n "$prof_choice" ]]; then MODEL_PROFILE="$prof_choice"; fi
 
@@ -897,20 +1011,28 @@ run_interactive_wizard() {
     fi
   fi
 
-  read -r -p "4) Integrate Phone Storage? [1=No, 2=Pull/Push to Phone Server (SFTP/WebDAV), 3=Mount Pod on Phone via WebDAV] (default 1): " ph_choice
-  case "${ph_choice:-1}" in
+  local default_ph_choice=1
+  if [[ -n "$PHONE_HOST" ]]; then
+    default_ph_choice=2
+  fi
+  read -r -p "4) Integrate Phone Storage? [1=No, 2=Pull/Push to Phone Server (SFTP/WebDAV), 3=Mount Pod on Phone via WebDAV] (default ${default_ph_choice}): " ph_choice
+  case "${ph_choice:-$default_ph_choice}" in
     2)
       PHONE_ENABLED=1
-      read -r -p "   Phone IP (Tailscale 100.x.y.z or LAN IP): " ph_host
-      PHONE_HOST="$ph_host"
-      read -r -p "   Phone Protocol [sftp | webdav | ftp] (default sftp): " ph_proto
+      read -r -p "   Phone IP (Tailscale 100.x.y.z or LAN IP)${PHONE_HOST:+ [default: ${PHONE_HOST}]}: " ph_host
+      if [[ -n "$ph_host" ]]; then PHONE_HOST="$ph_host"; fi
+      read -r -p "   Phone Protocol [sftp | webdav | ftp] (default ${PHONE_PROTOCOL}): " ph_proto
       if [[ -n "$ph_proto" ]]; then PHONE_PROTOCOL="$ph_proto"; fi
-      read -r -p "   Phone Port (default 8022 for Termux SFTP, 8080 for WebDAV): " ph_port
+      read -r -p "   Phone Port (default ${PHONE_PORT}): " ph_port
       if [[ -n "$ph_port" ]]; then PHONE_PORT="$ph_port"; fi
-      read -r -p "   Phone Username: " ph_user
-      PHONE_USER="$ph_user"
-      read -r -s -p "   Phone Password: " ph_pass; echo ""
-      PHONE_PASS="$ph_pass"
+      read -r -p "   Phone Username${PHONE_USER:+ [default: ${PHONE_USER}]}: " ph_user
+      if [[ -n "$ph_user" ]]; then PHONE_USER="$ph_user"; fi
+      if [[ -n "$PHONE_KEY_B64" ]]; then
+        echo "   Using Ed25519 SSH key from PHONE_KEY_B64 (no password needed)."
+      else
+        read -r -s -p "   Phone Password: " ph_pass; echo ""
+        PHONE_PASS="$ph_pass"
+      fi
       if [[ "$PHONE_HOST" == 100.* && -z "$TAILSCALE_AUTH_KEY" ]]; then
         read -r -p "   Tailscale Auth Key (tskey-auth-..., needed so Pod can reach your phone): " ts_k
         TAILSCALE_AUTH_KEY="$ts_k"
@@ -921,7 +1043,7 @@ run_interactive_wizard() {
       ;;
   esac
 
-  if [[ "${mode_choice:-2}" == "1" ]]; then
+  if [[ "$mode_choice" == "1" ]]; then
     if [[ -z "$RUNPOD_API_KEY" ]]; then
       read -r -s -p "Enter your RUNPOD_API_KEY: " rp_key
       echo ""
@@ -1039,6 +1161,8 @@ preflight() {
       fi
     elif (( DRY_RUN || SKIP_LAUNCH )); then
       log_warn "nvidia-smi not present (dry-run or build host) — continuing without live GPU check"
+    elif (( IS_ANDROID )); then
+      die 3 "Android (${PLATFORM_LABEL}) has no NVIDIA CUDA GPU. Use --wizard / --provision to launch a RunPod GPU pod, --phone-init to configure phone storage, or --backend cpu --skip-models for experimental CPU mode."
     else
       die 3 "BACKEND=cuda but nvidia-smi was not found"
     fi
@@ -1046,13 +1170,30 @@ preflight() {
     require_cmd rocm-smi
     log_info "ROCm GPU backend active"
   else
-    log_warn "BACKEND=cpu — inference will run on CPU only"
+    log_warn "BACKEND=cpu — inference will run on CPU only (slow on mobile ARM CPUs)"
+    if (( IS_TERMUX )) && ! (( DRY_RUN || SKIP_LAUNCH )); then
+      log_warn "Bare Termux uses Android Bionic libc; PyTorch/Gradio binary wheels usually require Termux proot-distro (Debian) or Android Native Linux Terminal."
+    fi
   fi
 
+  # Prefer Python >= 3.11 (required by 2026 PyTorch / SD.Next) when PYTHON_BIN is default 'python3'
+  if [[ "$PYTHON_BIN" == "python3" ]]; then
+    local cand
+    for cand in /opt/conda/bin/python3 /usr/local/bin/python3 python3.12 python3.11 python3; do
+      if command -v "$cand" >/dev/null 2>&1; then
+        local cver
+        cver="$("$cand" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo 0.0)"
+        if ver_ge "$cver" "3.11"; then
+          PYTHON_BIN="$(command -v "$cand")"
+          break
+        fi
+      fi
+    done
+  fi
   require_cmd "$PYTHON_BIN"
   local pyver
   pyver="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
-  log_info "Python version: ${pyver}"
+  log_info "Python binary: ${PYTHON_BIN} (${pyver})"
   ver_ge "$pyver" "3.10" || die 3 "Python >= 3.10 is required (found ${pyver})"
 
   if [[ -n "${RUNPOD_POD_ID:-}" ]]; then
@@ -1062,17 +1203,35 @@ preflight() {
 }
 
 #-----------------------------------------------------------------------------
-# System Dependencies (Ubuntu/Debian + rclone + uv + tcmalloc + inotify-tools)
+# System Dependencies (Ubuntu/Debian + Termux + rclone + uv + tcmalloc)
 #-----------------------------------------------------------------------------
 APT_PACKAGES=(
   git git-lfs curl wget ca-certificates python3-venv python3-pip python3-dev
   libgl1 libglib2.0-0 libsm6 libxrender1 libxext6 ffmpeg aria2 jq zstd
   inotify-tools fuse3 libgoogle-perftools4
 )
+TERMUX_PACKAGES=(
+  git git-lfs curl wget python openssh rclone jq aria2 zstd ffmpeg termux-tools
+)
 
 install_system_deps() {
   set_stage "sys-deps"
-  if command -v apt-get >/dev/null 2>&1; then
+  if (( IS_TERMUX )) && command -v pkg >/dev/null 2>&1; then
+    local missing=() p
+    for p in "${TERMUX_PACKAGES[@]}"; do
+      if ! dpkg -s "$p" >/dev/null 2>&1; then
+        missing+=("$p")
+      fi
+    done
+    if (( ${#missing[@]} )); then
+      log_info "Installing Termux packages: ${missing[*]}"
+      pkg update -y >/dev/null 2>&1 || true
+      pkg install -y "${missing[@]}" || log_warn "Some optional Termux packages failed to install; continuing"
+    else
+      log_info "All Termux packages already present"
+    fi
+    git lfs install >/dev/null 2>&1 || true
+  elif command -v apt-get >/dev/null 2>&1; then
     local missing=() p
     for p in "${APT_PACKAGES[@]}"; do
       if ! dpkg -s "$p" >/dev/null 2>&1; then
@@ -1088,11 +1247,11 @@ install_system_deps() {
     else
       log_info "All system packages already present"
     fi
+    git lfs install --system >/dev/null 2>&1 || git lfs install >/dev/null 2>&1 || true
   else
-    log_warn "apt-get not available — skipping apt package check"
+    log_warn "Neither pkg (Termux) nor apt-get available — skipping system package check"
   fi
 
-  git lfs install --system >/dev/null 2>&1 || git lfs install >/dev/null 2>&1 || true
   install_rclone
   install_uv
 }
@@ -1106,6 +1265,10 @@ install_rclone() {
     return 0
   fi
   log_info "Installing rclone (for Google Drive & Phone Storage integration)..."
+  if (( IS_TERMUX )) && command -v pkg >/dev/null 2>&1 && pkg install -y rclone >/dev/null 2>&1; then
+    log_info "rclone installed via Termux pkg"
+    return 0
+  fi
   if command -v apt-get >/dev/null 2>&1 && as_root apt-get install -y -qq rclone 2>/dev/null; then
     log_info "rclone installed via apt"
     return 0
@@ -1140,6 +1303,11 @@ install_uv() {
   fi
   if command -v uv >/dev/null 2>&1; then
     log_info "uv available: $(uv --version 2>/dev/null)"
+    return 0
+  fi
+  if (( IS_TERMUX )); then
+    log_info "Skipping astral uv installer on Termux (Bionic libc); using standard pip"
+    USE_UV=0
     return 0
   fi
   log_info "Installing astral uv for fast Python package resolution..."
@@ -1189,7 +1357,12 @@ sync_repo() {
     fi
   else
     if [[ -e "$SDNEXT_DIR" ]]; then
-      die 4 "${SDNEXT_DIR} exists but is not a git repository"
+      if [[ ! -d "${SDNEXT_DIR}/models" && ! -d "${SDNEXT_DIR}/outputs" && ! -f "${SDNEXT_DIR}/config.json" ]]; then
+        log_warn "Removing incomplete non-git ${SDNEXT_DIR} directory before fresh clone..."
+        rm -rf "$SDNEXT_DIR"
+      else
+        die 4 "${SDNEXT_DIR} exists (with user data) but is not a git repository"
+      fi
     fi
     log_info "Cloning ${SDNEXT_REPO} (branch: ${SDNEXT_BRANCH})..."
     mkdir -p "$(dirname "$SDNEXT_DIR")"
@@ -1225,6 +1398,7 @@ sync_one_extension() { # name url
       log_debug "Extension already present: ${name}"
     fi
   else
+    rm -rf "$dest" 2>/dev/null || true
     log_info "Cloning extension: ${name} (${url})"
     retry 2 git clone --depth 1 "$url" "$dest" || return 1
   fi
@@ -1268,40 +1442,107 @@ sync_extensions() {
   fi
 }
 
+_detect_driver_cuda_ver() {
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    return 0
+  fi
+  nvidia-smi 2>/dev/null | sed -nE 's/.*CUDA Version:[[:space:]]*([0-9]+\.[0-9]+).*/\1/p' | head -n1 || true
+}
+
+_configure_torch_command_for_driver() {
+  if [[ "$BACKEND" != "cuda" ]] || [[ -n "${TORCH_COMMAND:-}" ]]; then
+    return 0
+  fi
+  local drv_cuda
+  drv_cuda="$(_detect_driver_cuda_ver)"
+  if [[ -z "$drv_cuda" ]]; then
+    return 0
+  fi
+  log_info "NVIDIA driver max supported CUDA: ${drv_cuda}"
+  if ver_ge "$drv_cuda" "13.2"; then
+    # Default SD.Next install_cuda() uses torch+cu132
+    return 0
+  elif ver_ge "$drv_cuda" "12.8"; then
+    export TORCH_COMMAND="torch==2.9.1+cu128 torchvision==0.24.1+cu128 --index-url https://download.pytorch.org/whl/cu128"
+  elif ver_ge "$drv_cuda" "12.6"; then
+    export TORCH_COMMAND="torch==2.8.0+cu126 torchvision==0.23.0+cu126 --index-url https://download.pytorch.org/whl/cu126"
+  else
+    export TORCH_COMMAND="torch==2.6.0+cu124 torchvision==0.21.0+cu124 --index-url https://download.pytorch.org/whl/cu124"
+  fi
+  log_info "Driver-matched TORCH_COMMAND: ${TORCH_COMMAND}"
+}
+
 setup_venv() {
   set_stage "venv"
   VENV_DIR="${SDNEXT_DIR}/venv"
   VENV_PY="${VENV_DIR}/bin/python"
-  if (( DO_REINSTALL )) && [[ -d "$VENV_DIR" ]]; then
-    log_warn "--reinstall requested: wiping ${VENV_DIR}"
-    rm -rf "$VENV_DIR"
+
+  # Check if host system python has compatible PyTorch (>= 2.6) before inheriting --system-site-packages
+  local use_sys_site="$VENV_SYSTEM_SITE_PACKAGES"
+  if (( use_sys_site )) && [[ "$BACKEND" == "cuda" ]]; then
+    local sys_torch_ok="0"
+    sys_torch_ok="$("$PYTHON_BIN" -c '
+import re, torch
+m = re.match(r"^(\d+)\.(\d+)", torch.__version__)
+ok = bool(m and (int(m.group(1)), int(m.group(2))) >= (2, 6) and torch.cuda.is_available())
+print("1" if ok else "0")
+' 2>/dev/null || echo 0)"
+    if [[ "$sys_torch_ok" != "1" ]]; then
+      log_warn "Container PyTorch is < 2.6 or CUDA-unavailable — creating isolated venv so SD.Next gets torch >= 2.6"
+      use_sys_site=0
+    else
+      log_info "Container PyTorch >= 2.6 with CUDA detected — reusing via --system-site-packages"
+    fi
   fi
+
+  # Wipe stale venv if --reinstall OR broken OR inheriting old <2.6 torch when isolated is needed
+  if [[ -d "$VENV_DIR" ]]; then
+    if (( DO_REINSTALL )); then
+      log_warn "--reinstall requested: wiping ${VENV_DIR}"
+      rm -rf "$VENV_DIR"
+    elif [[ ! -x "$VENV_PY" ]] || ! "$VENV_PY" -c "import sys" >/dev/null 2>&1; then
+      log_warn "Existing venv ${VENV_DIR} is incomplete/corrupt — recreating"
+      rm -rf "$VENV_DIR"
+    elif (( ! use_sys_site )) && grep -qi 'include-system-site-packages = true' "${VENV_DIR}/pyvenv.cfg" 2>/dev/null; then
+      log_warn "Existing venv inherited outdated system-site-packages — recreating isolated venv"
+      rm -rf "$VENV_DIR"
+    fi
+  fi
+
   if [[ -x "$VENV_PY" ]]; then
     log_info "Using existing virtualenv: ${VENV_DIR}"
   else
     local -a site_flag=()
-    if (( VENV_SYSTEM_SITE_PACKAGES )); then
+    if (( use_sys_site )); then
       site_flag=(--system-site-packages)
     fi
+    local py_abs
+    py_abs="$(command -v "$PYTHON_BIN" 2>/dev/null || echo "$PYTHON_BIN")"
     if (( USE_UV )) && command -v uv >/dev/null 2>&1; then
-      log_info "Creating virtualenv with uv (${PYTHON_BIN} ${site_flag[*]:-})..."
-      retry 2 uv venv --python "$PYTHON_BIN" --seed "${site_flag[@]}" "$VENV_DIR" \
-        || retry 2 "$PYTHON_BIN" -m venv "${site_flag[@]}" "$VENV_DIR" \
+      log_info "Creating virtualenv with uv (${py_abs} ${site_flag[*]:-})..."
+      retry 2 uv venv --python "$py_abs" --seed "${site_flag[@]}" "$VENV_DIR" \
+        || retry 2 "$py_abs" -m venv "${site_flag[@]}" "$VENV_DIR" \
         || die 4 "venv creation failed"
     else
-      log_info "Creating virtualenv with ${PYTHON_BIN} -m venv ${site_flag[*]:-}..."
-      retry 2 "$PYTHON_BIN" -m venv "${site_flag[@]}" "$VENV_DIR" || die 4 "venv creation failed"
+      log_info "Creating virtualenv with ${py_abs} -m venv ${site_flag[*]:-}..."
+      retry 2 "$py_abs" -m venv "${site_flag[@]}" "$VENV_DIR" || die 4 "venv creation failed"
     fi
   fi
 
-  log_info "Ensuring pip, wheel, huggingface_hub[hf_transfer,cli] are installed..."
+  log_info "Ensuring pip, wheel, huggingface_hub[cli] are installed..."
   if (( USE_UV )) && command -v uv >/dev/null 2>&1; then
-    retry 3 uv pip install --python "$VENV_PY" --upgrade pip wheel "huggingface_hub[hf_transfer,cli]" \
-      || retry 3 "$VENV_PY" -m pip install --quiet --upgrade pip wheel "huggingface_hub[hf_transfer,cli]" \
+    retry 3 uv pip install --python "$VENV_PY" --upgrade pip wheel "huggingface_hub[cli]" \
+      || retry 3 "$VENV_PY" -m pip install --quiet --upgrade pip wheel "huggingface_hub[cli]" \
       || die 4 "Failed to bootstrap pip/huggingface_hub in venv"
+    if (( HF_HUB_ENABLE_HF_TRANSFER )); then
+      uv pip install --python "$VENV_PY" hf_transfer hf_xet >/dev/null 2>&1 || true
+    fi
   else
-    retry 3 "$VENV_PY" -m pip install --quiet --upgrade pip wheel "huggingface_hub[hf_transfer,cli]" \
+    retry 3 "$VENV_PY" -m pip install --quiet --upgrade pip wheel "huggingface_hub[cli]" \
       || die 4 "Failed to bootstrap pip/huggingface_hub in venv"
+    if (( HF_HUB_ENABLE_HF_TRANSFER )); then
+      "$VENV_PY" -m pip install --quiet hf_transfer hf_xet >/dev/null 2>&1 || true
+    fi
   fi
 }
 
@@ -1311,10 +1552,14 @@ run_installer() {
     log_info "--skip-install set: skipping SD.Next installer pipeline"
     return 0
   fi
+
+  _configure_torch_command_for_driver
+
   local -a args=()
   case "$BACKEND" in
     cuda) args+=(--use-cuda) ;;
     rocm) args+=(--use-rocm) ;;
+    cpu)  args+=(--use-cpu all) ;;
   esac
   if (( USE_UV )) && command -v uv >/dev/null 2>&1; then
     args+=(--uv)
@@ -1335,17 +1580,22 @@ run_installer() {
     export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${VENV_DIR}/lib"
   fi
 
-  # Execute SD.Next's full launch.py setup sequence (Gradio, Torch, ONNX, Diffusers, Submodules, Extensions, Requirements)
-  retry 2 "$VENV_PY" - "${args[@]}" <<'PYEOF' || { popd >/dev/null; die 4 "SD.Next installer failed — check ${SDNEXT_DIR}/sdnext.log"; }
-import sys, time
+  # Write runner to a file so retry() can re-execute cleanly without losing heredoc stdin
+  local installer_py="${WORKSPACE_DIR}/tmp/run_sdnext_installer.py"
+  cat >"$installer_py" <<'PYEOF'
+import sys
 import launch, installer
 
-launch.init_args()
+launch.args = launch.init_args()
 installer.args = launch.args
 installer.setup_logging(debug=launch.args.debug, trace=launch.args.trace, filename=launch.args.log)
 installer.get_logfile()
 installer.read_options()
+if hasattr(installer, "set_offline_mode"):
+    installer.set_offline_mode()
 installer.check_python()
+if hasattr(installer, "check_git"):
+    installer.check_git()
 installer.check_version()
 installer.check_venv()
 if not launch.args.skip_env:
@@ -1363,12 +1613,17 @@ launch.init_paths()
 if not launch.args.skip_extensions:
     installer.install_extensions()
     installer.install_requirements()
+if hasattr(installer, "extensions_preload") and launch.parser is not None:
+    installer.extensions_preload(launch.parser)
 if len(installer.errors) == 0:
     installer.update_state()
 else:
     print(f"Installer completed with non-fatal warnings: {installer.errors}", file=sys.stderr)
     installer.update_state()
 PYEOF
+
+  retry 2 "$VENV_PY" "$installer_py" "${args[@]}" \
+    || { popd >/dev/null; die 4 "SD.Next installer failed — check ${SDNEXT_DIR}/sdnext.log"; }
   popd >/dev/null
 
   local -a torch_check_args=()
@@ -1958,13 +2213,11 @@ your phone so your phone gets a private 100.x.y.z IP reachable from the Pod:
 
   A) On Android (Option 1 — Termux SFTP, fastest & supports background wake-lock):
      1. Install Tailscale & Termux. Turn Tailscale ON (note your phone's 100.x.y.z IP).
-     2. In Termux, run:
-          pkg update && pkg install openssh
-          termux-setup-storage
-          mkdir -p /sdcard/SDNext/{models,Lora,embeddings,inputs,outputs,wildcards,config}
-          passwd                  # set your SSH password
-          sshd                    # starts SFTP server on port 8022
-          whoami                  # note your username (e.g. u0_a245)
+     2. In Termux, run our automated one-command initializer:
+          ./deploy-sdnext.sh --phone-init
+        (Or manually: pkg install openssh rclone && termux-setup-storage &&
+         mkdir -p /sdcard/SDNext/{models,Lora,embeddings,inputs,outputs,wildcards,config} &&
+         termux-wake-lock && passwd && sshd)
 
   B) On Android (Option 2 — GUI App: Material Files / Cx File Explorer / Round Sync):
      1. Open Material Files or Cx File Explorer -> "Network" / "Access from network".
@@ -1977,7 +2230,7 @@ your phone so your phone gets a private 100.x.y.z IP reachable from the Pod:
 
   D) Launch deploy-sdnext.sh with your phone connected:
        export TAILSCALE_AUTH_KEY="tskey-auth-xxxxx"   # from login.tailscale.com/admin/settings/keys
-       export PHONE_PASS="your-phone-password"
+       export PHONE_PASS="your-phone-password"        # or PHONE_KEY_B64 from --phone-init
        ./deploy-sdnext.sh \
          --phone-host 100.x.y.z \
          --phone-port 8022 \
@@ -2006,6 +2259,199 @@ METHOD 3: Peer-to-Peer Real-Time Sync with Syncthing (Zero Port-Forwarding)
   4. Accept the folder share prompt on your phone for instant 2-way P2P sync!
 ================================================================================
 EOF
+}
+
+_detect_phone_ips() {
+  local ts_ip="" lan_ip="" out=""
+  if command -v tailscale >/dev/null 2>&1; then
+    ts_ip="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+  fi
+  if command -v ip >/dev/null 2>&1; then
+    out="$(ip -4 -o addr show 2>/dev/null || true)"
+  fi
+  if [[ -z "$out" ]] && command -v ifconfig >/dev/null 2>&1; then
+    out="$(ifconfig 2>/dev/null || true)"
+  fi
+  if [[ -z "$out" && -r /proc/net/fib_trie ]]; then
+    out="$(cat /proc/net/fib_trie 2>/dev/null || true)"
+  fi
+  if [[ -n "$out" ]]; then
+    if [[ -z "$ts_ip" ]]; then
+      ts_ip="$(printf '%s\n' "$out" | grep -oE '100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+' | head -n1 || true)"
+    fi
+    lan_ip="$(printf '%s\n' "$out" | grep -oE '(192\.168\.[0-9]+\.[0-9]+|10\.[0-9]+\.[0-9]+\.[0-9]+|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+)' | head -n1 || true)"
+  fi
+  printf '%s|%s\n' "$ts_ip" "$lan_ip"
+}
+
+phone_init_android() {
+  set_stage "phone-init"
+  log_info "Initializing Android/Control-Node environment (platform=${PLATFORM_LABEL})..."
+
+  local phone_storage_root="/sdcard/SDNext"
+  local ssh_port=8022
+
+  if (( IS_TERMUX )); then
+    if command -v pkg >/dev/null 2>&1; then
+      local -a need=() p
+      for p in openssh rclone curl git python jq termux-tools; do
+        if ! dpkg -s "$p" >/dev/null 2>&1; then
+          need+=("$p")
+        fi
+      done
+      if (( ${#need[@]} > 0 )); then
+        log_info "Installing Termux packages: ${need[*]}"
+        pkg update -y >/dev/null 2>&1 || true
+        pkg install -y "${need[@]}" || die 10 "Failed to install Termux packages: ${need[*]}"
+      fi
+    fi
+
+    if [[ ! -d /sdcard/Android ]] && command -v termux-setup-storage >/dev/null 2>&1; then
+      log_info "Requesting Android shared storage permission (accept the prompt if shown)..."
+      termux-setup-storage || true
+      sleep 2
+    fi
+    if [[ ! -w /sdcard ]] && [[ -w "${HOME}/storage/shared" ]]; then
+      phone_storage_root="${HOME}/storage/shared/SDNext"
+    elif [[ ! -w /sdcard ]]; then
+      log_warn "/sdcard is not writable — using ${HOME}/SDNext (run 'termux-setup-storage' to grant /sdcard access)"
+      phone_storage_root="${HOME}/SDNext"
+    fi
+
+    if command -v termux-wake-lock >/dev/null 2>&1; then
+      termux-wake-lock 2>/dev/null && log_info "Acquired Termux wake-lock (keeps sshd alive when screen sleeps)" || true
+    fi
+  elif (( IS_ANDROID_VM )); then
+    if command -v apt-get >/dev/null 2>&1; then
+      local -a need=() p
+      for p in openssh-server rclone curl git python3 jq; do
+        if ! dpkg -s "$p" >/dev/null 2>&1; then
+          need+=("$p")
+        fi
+      done
+      if (( ${#need[@]} > 0 )); then
+        log_info "Installing Android Native Terminal packages: ${need[*]}"
+        export DEBIAN_FRONTEND=noninteractive
+        as_root apt-get update -qq && as_root apt-get install -y -qq "${need[@]}" || log_warn "Some packages failed to install"
+      fi
+    fi
+    if [[ -d /mnt/shared && -w /mnt/shared ]]; then
+      phone_storage_root="/mnt/shared/SDNext"
+    else
+      phone_storage_root="${HOME}/SDNext"
+    fi
+    if [[ -d /etc/ssh/sshd_config.d ]]; then
+      printf 'Port %s\nPubkeyAuthentication yes\n' "$ssh_port" | as_root tee /etc/ssh/sshd_config.d/99-sdnext-port8022.conf >/dev/null 2>&1 || true
+    fi
+  else
+    log_warn "Not running inside Termux or Android Native Terminal — initializing generic control/storage layout"
+    phone_storage_root="${HOME}/SDNext"
+  fi
+
+  mkdir -p \
+    "${phone_storage_root}/models/Stable-diffusion" \
+    "${phone_storage_root}/models/Lora" \
+    "${phone_storage_root}/models/embeddings" \
+    "${phone_storage_root}/models/ESRGAN" \
+    "${phone_storage_root}/models/yolo" \
+    "${phone_storage_root}/inputs" \
+    "${phone_storage_root}/outputs" \
+    "${phone_storage_root}/wildcards" \
+    "${phone_storage_root}/config" \
+    "${phone_storage_root}/logs"
+  log_info "Created storage folders at: ${phone_storage_root}"
+
+  # Provision dedicated Ed25519 SSH keypair for passwordless RunPod <-> Phone SFTP sync
+  mkdir -p "${HOME}/.ssh"
+  chmod 700 "${HOME}/.ssh"
+  local key_path="${HOME}/.ssh/sdnext_phone_ed25519"
+  if [[ ! -f "$key_path" ]] && command -v ssh-keygen >/dev/null 2>&1; then
+    ssh-keygen -t ed25519 -N "" -C "sdnext-runpod-sync" -f "$key_path" >/dev/null 2>&1 \
+      || log_warn "ssh-keygen failed — you can still use password auth via 'passwd'"
+  fi
+  if [[ -f "${key_path}.pub" ]]; then
+    touch "${HOME}/.ssh/authorized_keys"
+    chmod 600 "${HOME}/.ssh/authorized_keys"
+    local pub_key
+    pub_key="$(cat "${key_path}.pub")"
+    if ! grep -qF "$pub_key" "${HOME}/.ssh/authorized_keys" 2>/dev/null; then
+      printf '%s\n' "$pub_key" >>"${HOME}/.ssh/authorized_keys"
+    fi
+  fi
+
+  # Start sshd on port 8022
+  if (( IS_TERMUX )); then
+    if ! pgrep -x sshd >/dev/null 2>&1; then
+      local sshd_bin
+      sshd_bin="$(command -v sshd 2>/dev/null || true)"
+      if [[ -n "$sshd_bin" ]]; then
+        "$sshd_bin" >/dev/null 2>&1 && log_info "Started Termux sshd on port ${ssh_port}" || log_warn "Could not start sshd automatically — run 'sshd' manually"
+      fi
+    else
+      log_info "Termux sshd already running on port ${ssh_port}"
+    fi
+  elif (( IS_ANDROID_VM )); then
+    as_root mkdir -p /run/sshd 2>/dev/null || true
+    as_root ssh-keygen -A >/dev/null 2>&1 || true
+    as_root systemctl restart ssh 2>/dev/null || as_root service ssh restart 2>/dev/null || as_root /usr/sbin/sshd -p "$ssh_port" 2>/dev/null || true
+  fi
+
+  local phone_user
+  phone_user="$(whoami 2>/dev/null || id -un 2>/dev/null || echo droid)"
+  local ips ts_ip lan_ip detected_host
+  ips="$(_detect_phone_ips)"
+  ts_ip="${ips%%|*}"
+  lan_ip="${ips#*|}"
+  detected_host="${ts_ip:-${lan_ip:-100.x.y.z}}"
+
+  local key_b64=""
+  if [[ -f "$key_path" ]]; then
+    key_b64="$(b64_encode_file "$key_path")"
+  fi
+
+  local env_file="${WORKSPACE_DIR}/phone-env.sh"
+  cat >"$env_file" <<EOF
+# Auto-generated by deploy-sdnext.sh --phone-init (v${SCRIPT_VERSION})
+export PHONE_ENABLED=1
+export PHONE_PROTOCOL="sftp"
+export PHONE_HOST="${detected_host}"
+export PHONE_PORT=${ssh_port}
+export PHONE_USER="${phone_user}"
+export PHONE_ROOT="${phone_storage_root}"
+export PHONE_KEY_B64="${key_b64}"
+EOF
+  chmod 600 "$env_file"
+
+  echo ""
+  echo "=================================================================="
+  echo " Android Phone Storage & Control Node Ready (${PLATFORM_LABEL})"
+  echo "=================================================================="
+  echo " Storage Folder : ${phone_storage_root}"
+  echo " SSH Username   : ${phone_user} (port ${ssh_port})"
+  echo " Tailscale IP   : ${ts_ip:-not detected (turn on Tailscale app & replace 100.x.y.z)}"
+  if [[ -n "$lan_ip" ]]; then
+    echo " LAN Wi-Fi IP   : ${lan_ip}"
+  fi
+  echo " Saved Env File : ${env_file}"
+  echo ""
+  if (( IS_ANDROID_VM )); then
+    echo " NOTE (Android Native Terminal VM):"
+    echo "   The Debian VM sits behind Android's AVF NAT. Android's Tailscale app"
+    echo "   does not forward inbound port ${ssh_port} into the VM. Either:"
+    echo "     a) Install Tailscale inside this VM: curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up"
+    echo "     b) Or use --phone-webdav / SYNCTHING_ENABLED=1 on your RunPod pod."
+    echo ""
+  fi
+  echo " NEXT STEPS:"
+  echo "   1. Load phone settings & launch the RunPod provisioning wizard:"
+  echo "        source \"${env_file}\""
+  echo "        export RUNPOD_API_KEY=\"rp_your_key\""
+  echo "        export TAILSCALE_AUTH_KEY=\"tskey-auth-your_key\""
+  echo "        bash \"$0\" --wizard"
+  echo ""
+  echo "   2. Or auto-provision a 24GB GPU pod immediately:"
+  echo "        bash \"$0\" --provision --gpu-tier 24gb --model-profile core --idle-shutdown 45"
+  echo "=================================================================="
 }
 
 setup_tailscale_userspace() {
@@ -2487,6 +2933,7 @@ build_launch_args() {
   case "$BACKEND" in
     cuda) LAUNCH_ARGS+=(--use-cuda) ;;
     rocm) LAUNCH_ARGS+=(--use-rocm) ;;
+    cpu)  LAUNCH_ARGS+=(--use-cpu all) ;;
   esac
   if (( USE_UV )) && command -v uv >/dev/null 2>&1; then
     LAUNCH_ARGS+=(--uv)
@@ -2831,6 +3278,7 @@ print_summary() {
 print_plan() {
   build_launch_args
   log_info "================ DRY RUN PLAN (v${SCRIPT_VERSION}) ================"
+  log_info "Platform         : ${PLATFORM_LABEL}"
   log_info "Workspace        : ${WORKSPACE_DIR}"
   log_info "SD.Next Repo     : ${SDNEXT_REPO} @ ${SDNEXT_BRANCH}${SDNEXT_COMMIT:+ (${SDNEXT_COMMIT})}"
   log_info "Install Dir      : ${SDNEXT_DIR}"
@@ -2855,10 +3303,14 @@ print_plan() {
 # Main Entrypoint
 #-----------------------------------------------------------------------------
 main() {
-  log_info "deploy-sdnext.sh v${SCRIPT_VERSION} starting (run ${RUN_STAMP})"
+  log_info "deploy-sdnext.sh v${SCRIPT_VERSION} starting (run ${RUN_STAMP}, platform=${PLATFORM_LABEL})"
 
   if (( PHONE_SETUP_GUIDE_ONLY )); then
     print_phone_setup_guide
+    exit 0
+  fi
+  if (( PHONE_INIT_ONLY )); then
+    phone_init_android
     exit 0
   fi
   if (( WIZARD_MODE )); then
