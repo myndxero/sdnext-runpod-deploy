@@ -11,6 +11,9 @@ on:
       - "android-app/**"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -36,3 +39,20 @@ jobs:
         with:
           name: SDNextRunPod-v${{ steps.ver.outputs.version }}-debug
           path: android-app/app/build/outputs/apk/debug/SDNextRunPod-v*-debug.apk
+      - name: Publish GitHub Release with direct APK link
+        if: github.event_name != 'pull_request'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="android-v${{ steps.ver.outputs.version }}"
+          APK=$(ls android-app/app/build/outputs/apk/debug/SDNextRunPod-v*-debug.apk | head -n1)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — bump versionName in app/build.gradle.kts for a new release."
+          else
+            gh release create "$TAG" "$APK" \
+              --target "${{ github.sha }}" \
+              --title "SD.Next RunPod Android v${{ steps.ver.outputs.version }}" \
+              --notes "Direct APK download for branch \`${{ github.ref_name }}\` (\`${{ github.sha }}\`)." \
+              --prerelease
+          fi
