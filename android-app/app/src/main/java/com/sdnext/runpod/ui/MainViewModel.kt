@@ -19,7 +19,9 @@ import com.sdnext.runpod.data.RunPodPod
 import com.sdnext.runpod.data.VaultStore
 import com.sdnext.runpod.data.WebDavClient
 import com.sdnext.runpod.data.WebUiProbeState
+import com.sdnext.runpod.data.filterPodLogLines
 import com.sdnext.runpod.service.PodMonitorService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -103,6 +105,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var probeJob: Job? = null
     private var logJob: Job? = null
     private var podsAutoRefreshJob: Job? = null
+    private var provisionJob: Job? = null
     private var logSeq = 0L
 
     init {
@@ -296,13 +299,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelProvisioning() {
+        provisionJob?.cancel()
+        provisionJob = null
+        _uiState.update { it.copy(isProvisioning = false, statusBanner = null) }
+        emitToast("GPU auto-retry cancelled")
+    }
+
     fun provisionBestOrSelectedGpu(selectedGpu: GpuCandidate? = null) {
-        val cfg = _uiState.value.config
-        if (cfg.runpodApiKey.isBlank()) {
+        val initialCfg = _uiState.value.config
+        if (initialCfg.runpodApiKey.isBlank()) {
             _uiState.update { it.copy(errorMessage = "Add your RunPod API Key in Settings first.") }
             return
         }
-        viewModelScope.launch {
+        provisionJob?.cancel()
+        provisionJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isProvisioning = true,
@@ -310,25 +321,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     statusBanner = "Selecting optimal RunPod GPU..."
                 )
             }
-            val gpuResult = if (selectedGpu != null) {
-                Result.success(selectedGpu)
-            } else {
+            var attempt = 1
+            while (isActive) {
+                val cfg = _uiState.value.config
                 val tier = GpuTier.fromId(cfg.defaultGpuTier)
                 val profile = ModelProfile.fromId(cfg.modelProfile)
                 val minVram = if (tier == GpuTier.AUTO) profile.recommendedVramGb else tier.minVramGb
-                runPod.fetchAvailableGpus(cfg.runpodApiKey, minVram, cfg.maxUsdPerHr, cfg.cloudType)
-                    .mapCatching { list ->
-                        list.firstOrNull()
-                            ?: error("No GPUs available >= ${minVram}GB under $${String.format("%.2f", cfg.maxUsdPerHr)}/hr")
-                    }
-            }
 
-            gpuResult.onSuccess { gpu ->
-                _uiState.update {
-                    it.copy(statusBanner = "Deploying ${gpu.displayName} ($${String.format("%.2f", gpu.pricePerHr)}/hr)...")
+                val candidatesResult = if (selectedGpu != null) {
+                    Result.success(listOf(selectedGpu))
+                } else {
+                    runPod.fetchAvailableGpus(cfg.runpodApiKey, minVram, cfg.maxUsdPerHr, cfg.cloudType)
                 }
-                runPod.createPod(cfg, gpu)
-                    .onSuccess { podId ->
+
+                if (candidatesResult.isFailure) {
+                    val msg = candidatesResult.exceptionOrNull()?.message ?: "GPU query failed"
+                    if (msg.contains("401") || msg.contains("403") || msg.contains("Unauthorized", ignoreCase = true)) {
+                        _uiState.update {
+                            it.copy(isProvisioning = false, statusBanner = null, errorMessage = msg)
+                        }
+                        return@launch
+                    }
+                    _uiState.update {
+                        it.copy(statusBanner = "Attempt #$attempt query failed ($msg) — retrying in 5s...")
+                    }
+                    attempt++
+                    delay(5_000L)
+                    continue
+                }
+                val candidates = candidatesResult.getOrDefault(emptyList())
+
+                if (candidates.isEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            statusBanner = "No GPUs >= ${minVram}GB under $${String.format("%.2f", cfg.maxUsdPerHr)}/hr (${cfg.cloudType}) — retrying in 5s (attempt #$attempt)..."
+                        )
+                    }
+                    attempt++
+                    delay(5_000L)
+                    continue
+                }
+
+                var lastDeployErr: String? = null
+                for (gpu in candidates.take(5)) {
+                    if (!isActive) return@launch
+                    _uiState.update {
+                        it.copy(statusBanner = "Deploying ${gpu.displayName} ($${String.format("%.2f", gpu.pricePerHr)}/hr)...")
+                    }
+                    val createRes = runPod.createPod(cfg, gpu)
+                    if (createRes.isSuccess) {
+                        val podId = createRes.getOrThrow()
                         vault.setActivePodId(podId)
                         _uiState.update {
                             it.copy(
@@ -349,24 +391,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ensureLogStreamForPod(podId, forceRestart = true)
                         refreshPods(false)
                         startWebUiPolling()
-                    }
-                    .onFailure { err ->
-                        _uiState.update {
-                            it.copy(
-                                isProvisioning = false,
-                                statusBanner = null,
-                                errorMessage = err.message ?: "Pod deployment failed"
-                            )
+                        return@launch
+                    } else {
+                        val errMsg = createRes.exceptionOrNull()?.message ?: "Pod deployment failed"
+                        if (errMsg.contains("401") || errMsg.contains("403") || errMsg.contains("Unauthorized", ignoreCase = true)) {
+                            _uiState.update {
+                                it.copy(isProvisioning = false, statusBanner = null, errorMessage = errMsg)
+                            }
+                            return@launch
                         }
+                        lastDeployErr = errMsg
                     }
-            }.onFailure { err ->
+                }
+
                 _uiState.update {
                     it.copy(
-                        isProvisioning = false,
-                        statusBanner = null,
-                        errorMessage = err.message ?: "No matching GPUs available"
+                        statusBanner = "${lastDeployErr ?: "No GPU capacity right now"} — retrying in 5s (attempt #$attempt)..."
                     )
                 }
+                attempt++
+                delay(5_000L)
             }
         }
     }
@@ -662,13 +706,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         logJob = viewModelScope.launch {
-            runPod.streamPodLogs(apiKey = apiKey, podId = podId, source = null, tail = 300)
+            runPod.streamPodLogs(apiKey = apiKey, podId = podId, source = null, tail = 1000)
                 .collect { event ->
                     when (event) {
                         is PodLogEvent.Entry -> {
                             val seqLine = event.line.copy(id = "${++logSeq}")
                             _uiState.update { state ->
-                                val nextLines = (state.logLines + seqLine).takeLast(1500)
+                                val nextLines = (state.logLines + seqLine).takeLast(3000)
                                 val msg = seqLine.message
                                 val nextWarning = when {
                                     msg.contains("container exited with code", ignoreCase = true) ||
@@ -699,6 +743,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+        }
+    }
+
+    fun exportLogsText(): String {
+        val s = _uiState.value
+        if (s.logFilter == PodLogFilter.SDNEXT_FILE) {
+            return s.sdnextFileLog
+        }
+        val filtered = filterPodLogLines(s.logLines, s.logFilter)
+        return filtered.joinToString("\n") { entry ->
+            listOfNotNull(
+                entry.timestamp.takeIf { it.isNotBlank() },
+                "[${entry.source}]",
+                entry.message
+            ).joinToString(" ")
+        }
+    }
+
+    fun saveLogsToUri(uri: Uri) {
+        val text = exportLogsText()
+        if (text.isBlank()) {
+            emitToast("No logs to save yet")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { os ->
+                    os.write(text.toByteArray(Charsets.UTF_8))
+                } ?: error("Cannot open destination file")
+            }.onSuccess {
+                emitToast("Logs saved to file")
+            }.onFailure { err ->
+                emitToast("Save failed: ${err.message}")
+            }
         }
     }
 
@@ -739,6 +817,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         probeJob?.cancel()
         logJob?.cancel()
         podsAutoRefreshJob?.cancel()
+        provisionJob?.cancel()
         super.onCleared()
     }
 }

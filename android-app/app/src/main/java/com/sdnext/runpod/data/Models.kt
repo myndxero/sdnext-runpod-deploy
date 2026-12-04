@@ -131,6 +131,7 @@ enum class PodLogFilter(val id: String, val label: String) {
     ALL("all", "All"),
     CONTAINER("container", "Container"),
     SYSTEM("system", "System"),
+    ERRORS("errors", "Errors"),
     SDNEXT_FILE("sdnext_log", "sdnext.log")
 }
 
@@ -139,5 +140,31 @@ data class PodLogLine(
     val timestamp: String,
     val source: String,
     val message: String
-)
+) {
+    val isError: Boolean
+        get() {
+            val l = message.lowercase()
+            return l.contains("exited with code") ||
+                l.contains("[error") ||
+                l.contains("error:") ||
+                l.contains("modulenotfounderror") ||
+                l.contains("traceback") ||
+                l.contains("fatal") ||
+                l.contains("failed")
+        }
+
+    val isWarning: Boolean
+        get() {
+            val l = message.lowercase()
+            return l.contains("[warn") || l.contains("warning")
+        }
+}
+
+fun filterPodLogLines(lines: List<PodLogLine>, filter: PodLogFilter): List<PodLogLine> = when (filter) {
+    PodLogFilter.ALL -> lines
+    PodLogFilter.CONTAINER -> lines.filter { it.source != "system" }
+    PodLogFilter.SYSTEM -> lines.filter { it.source == "system" }
+    PodLogFilter.ERRORS -> lines.filter { it.isError || it.isWarning }
+    PodLogFilter.SDNEXT_FILE -> emptyList()
+}
 

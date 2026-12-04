@@ -173,4 +173,18 @@ class RunPodClientTest {
         assertTrue(err.isAuthError)
         assertTrue(err.message.contains("403"))
     }
+
+    @Test
+    fun `filterPodLogLines filters container system and error entries cleanly`() {
+        val info = PodLogLine("1", "17:00:31", "container", "[INFO] [venv] Using existing virtualenv")
+        val warn = PodLogLine("2", "17:00:32", "container", "[WARN] [installer] Attempt 1/2 failed")
+        val pyErr = PodLogLine("3", "17:00:32", "container", "ModuleNotFoundError: No module named 'launch'")
+        val sys = PodLogLine("4", "17:00:36", "system", "container exited with code 4")
+        val all = listOf(info, warn, pyErr, sys)
+
+        assertEquals(4, filterPodLogLines(all, PodLogFilter.ALL).size)
+        assertEquals(3, filterPodLogLines(all, PodLogFilter.CONTAINER).size)
+        assertEquals(1, filterPodLogLines(all, PodLogFilter.SYSTEM).size)
+        assertEquals(listOf(warn, pyErr, sys), filterPodLogLines(all, PodLogFilter.ERRORS))
+    }
 }

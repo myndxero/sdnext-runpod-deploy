@@ -1,5 +1,7 @@
 package com.sdnext.runpod.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Terminal
@@ -59,6 +62,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.sdnext.runpod.data.PodLogFilter
 import com.sdnext.runpod.data.PodLogLine
+import com.sdnext.runpod.data.filterPodLogLines
 
 private val TerminalBg = Color(0xFF060A12)
 private val TerminalHeaderBg = Color(0xFF0F172A)
@@ -189,13 +193,16 @@ fun PodLogDialog(
     val listState = rememberLazyListState()
     val targetPod = state.pods.firstOrNull { it.id == state.logPodId } ?: state.activePod
 
-    val visibleLines = remember(state.logLines, state.logFilter) {
-        when (state.logFilter) {
-            PodLogFilter.ALL -> state.logLines
-            PodLogFilter.CONTAINER -> state.logLines.filter { it.source != "system" }
-            PodLogFilter.SYSTEM -> state.logLines.filter { it.source == "system" }
-            PodLogFilter.SDNEXT_FILE -> emptyList()
+    val saveLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.saveLogsToUri(uri)
         }
+    }
+
+    val visibleLines = remember(state.logLines, state.logFilter) {
+        filterPodLogLines(state.logLines, state.logFilter)
     }
 
     LaunchedEffect(visibleLines.size, autoScroll, state.logFilter) {
@@ -260,23 +267,20 @@ fun PodLogDialog(
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = {
-                            val textToCopy = if (state.logFilter == PodLogFilter.SDNEXT_FILE) {
-                                state.sdnextFileLog
-                            } else {
-                                visibleLines.joinToString("\n") { entry ->
-                                    listOfNotNull(
-                                        entry.timestamp.takeIf { it.isNotBlank() },
-                                        "[${entry.source}]",
-                                        entry.message
-                                    ).joinToString(" ")
-                                }
-                            }
+                            val textToCopy = viewModel.exportLogsText()
                             if (textToCopy.isNotBlank()) {
                                 clipboard.setText(AnnotatedString(textToCopy))
                                 viewModel.emitToast("Copied logs to clipboard")
                             }
                         }) {
                             Icon(Icons.Default.ContentCopy, contentDescription = "Copy Logs")
+                        }
+                        IconButton(onClick = {
+                            val podPart = state.logPodId.ifBlank { "pod" }
+                            val suffix = if (state.logFilter == PodLogFilter.SDNEXT_FILE) "sdnext-log" else state.logFilter.id
+                            saveLauncher.launch("sdnext-${podPart}-${suffix}.txt")
+                        }) {
+                            Icon(Icons.Default.Download, contentDescription = "Save Logs")
                         }
                         IconButton(onClick = { viewModel.reconnectLogs() }) {
                             Icon(Icons.Default.Refresh, contentDescription = "Refresh / Reconnect")
@@ -401,15 +405,9 @@ fun PodLogDialog(
 @Composable
 private fun LogLineRow(entry: PodLogLine) {
     val msg = entry.message
-    val lower = msg.lowercase()
     val lineColor = when {
-        lower.contains("exited with code") ||
-            lower.contains("[error") ||
-            lower.contains("error:") ||
-            lower.contains("traceback") ||
-            lower.contains("fatal") ||
-            lower.contains("failed") -> MaterialTheme.colorScheme.error
-        lower.contains("[warn") || lower.contains("warning") -> WarnAmber
+        entry.isError -> MaterialTheme.colorScheme.error
+        entry.isWarning -> WarnAmber
         entry.source == "system" -> SysCyan
         else -> Color(0xFFE2E8F0)
     }
