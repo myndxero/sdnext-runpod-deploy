@@ -187,4 +187,30 @@ class RunPodClientTest {
         assertEquals(1, filterPodLogLines(all, PodLogFilter.SYSTEM).size)
         assertEquals(listOf(warn, pyErr, sys), filterPodLogLines(all, PodLogFilter.ERRORS))
     }
+
+    @Test
+    fun `encodeRcloneConfigIfNeeded encodes raw ini and cleans base64`() {
+        val rawIni = "[gdrive]\ntype = drive\nscope = drive\n"
+        val encoded = RunPodClient.encodeRcloneConfigIfNeeded(rawIni)
+        val decoded = String(java.util.Base64.getDecoder().decode(encoded), Charsets.UTF_8)
+        assertEquals("[gdrive]\ntype = drive\nscope = drive\n", decoded)
+
+        assertEquals("YWJjZGVm", RunPodClient.encodeRcloneConfigIfNeeded("  YWJj\n ZGVm \t"))
+        assertEquals("", RunPodClient.encodeRcloneConfigIfNeeded("   "))
+    }
+
+    @Test
+    fun `model profile recommendedVolumeGb scales above approxDiskGb`() {
+        assertEquals(50, ModelProfile.MINIMAL.recommendedVolumeGb)
+        assertEquals(100, ModelProfile.CORE.recommendedVolumeGb)
+        assertEquals(150, ModelProfile.FLUX.recommendedVolumeGb)
+        assertEquals(180, ModelProfile.VIDEO.recommendedVolumeGb)
+        assertEquals(400, ModelProfile.FULL.recommendedVolumeGb)
+        ModelProfile.entries.forEach { profile ->
+            assertTrue(
+                "${profile.id} volume ${profile.recommendedVolumeGb} should exceed approxDiskGb ${profile.approxDiskGb}",
+                profile.recommendedVolumeGb >= profile.approxDiskGb + 20
+            )
+        }
+    }
 }

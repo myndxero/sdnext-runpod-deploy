@@ -218,7 +218,9 @@ class RunPodClient(
             if (config.webdavEnabled && config.webdavPass.isNotBlank()) {
                 envPairs += "POD_WEBDAV_PASS" to config.webdavPass
             }
-            if (config.rcloneConfigB64.isNotBlank()) envPairs += "RCLONE_CONFIG_B64" to config.rcloneConfigB64
+            if (config.rcloneConfigB64.isNotBlank()) {
+                envPairs += "RCLONE_CONFIG_B64" to encodeRcloneConfigIfNeeded(config.rcloneConfigB64)
+            }
             if (config.hfToken.isNotBlank()) envPairs += "HF_TOKEN" to config.hfToken
             if (config.civitaiToken.isNotBlank()) envPairs += "CIVITAI_TOKEN" to config.civitaiToken
             if (config.gradioAuth.isNotBlank()) envPairs += "GRADIO_AUTH" to config.gradioAuth
@@ -573,6 +575,16 @@ class RunPodClient(
                 return if (entry.source == "system") "System: $msg" else msg
             }
             return null
+        }
+
+        fun encodeRcloneConfigIfNeeded(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            return if (trimmed.startsWith("[")) {
+                java.util.Base64.getEncoder().encodeToString((trimmed + "\n").toByteArray(Charsets.UTF_8))
+            } else {
+                trimmed.replace(Regex("\\s+"), "")
+            }
         }
 
         fun sanitizeApiKey(raw: String): String {

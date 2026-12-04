@@ -188,13 +188,32 @@ fun PodsScreen(
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("One-Tap GPU Provisioner", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
 
-                        Text("Model Profile", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val selectedProfile = ModelProfile.fromId(state.config.modelProfile)
+                        Text(
+                            "Model Profile • ~${selectedProfile.approxDiskGb} GB models • ${state.config.podVolumeGb} GB Pod Disk",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (state.config.podVolumeGb < selectedProfile.approxDiskGb + 20) {
+                            Text(
+                                "Warning: ${state.config.podVolumeGb} GB may be tight for ${selectedProfile.id.uppercase()} (recommended >= ${selectedProfile.recommendedVolumeGb} GB in Settings).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             ModelProfile.entries.forEach { prof ->
                                 FilterChip(
                                     selected = state.config.modelProfile == prof.id,
-                                    onClick = { viewModel.updateConfig({ it.copy(modelProfile = prof.id) }) },
-                                    label = { Text(prof.id.uppercase()) }
+                                    onClick = {
+                                        viewModel.updateConfig({
+                                            it.copy(
+                                                modelProfile = prof.id,
+                                                podVolumeGb = prof.recommendedVolumeGb
+                                            )
+                                        })
+                                    },
+                                    label = { Text("${prof.id.uppercase()} (${prof.recommendedVolumeGb}GB)") }
                                 )
                             }
                         }

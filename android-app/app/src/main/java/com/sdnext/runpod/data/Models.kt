@@ -21,12 +21,18 @@ enum class GpuTier(val id: String, val label: String, val minVramGb: Int) {
     }
 }
 
-enum class ModelProfile(val id: String, val label: String, val recommendedVramGb: Int, val approxDiskGb: Int) {
-    MINIMAL("minimal", "Minimal (SDXL Base)", 12, 8),
-    CORE("core", "Core (SD1.5 + SDXL + FLUX Klein/Schnell)", 24, 28),
-    FLUX("flux", "FLUX Suite (1/2/3)", 24, 65),
-    VIDEO("video", "Video (Wan 2.2 + Hunyuan)", 48, 78),
-    FULL("full", "Full 2026 Library", 48, 290);
+enum class ModelProfile(
+    val id: String,
+    val label: String,
+    val recommendedVramGb: Int,
+    val approxDiskGb: Int,
+    val recommendedVolumeGb: Int
+) {
+    MINIMAL("minimal", "Minimal (SDXL Base)", 12, 8, 50),
+    CORE("core", "Core (SD1.5 + SDXL + FLUX Klein/Schnell)", 24, 28, 100),
+    FLUX("flux", "FLUX Suite (1/2/3)", 24, 65, 150),
+    VIDEO("video", "Video (Wan 2.2 + Hunyuan)", 48, 78, 180),
+    FULL("full", "Full 2026 Library", 48, 290, 400);
 
     companion object {
         fun fromId(id: String): ModelProfile = entries.firstOrNull { it.id == id } ?: CORE

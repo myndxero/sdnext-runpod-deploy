@@ -205,13 +205,19 @@ fun SettingsScreen(
                         }
                     }
 
-                    Text("Model Profile", style = MaterialTheme.typography.labelMedium)
+                    Text("Model Profile (auto-sets Volume GB)", style = MaterialTheme.typography.labelMedium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ModelProfile.entries.forEach { prof ->
                             FilterChip(
                                 selected = draft.modelProfile == prof.id,
-                                onClick = { draft = draft.copy(modelProfile = prof.id) },
-                                label = { Text(prof.id.uppercase()) }
+                                onClick = {
+                                    draft = draft.copy(
+                                        modelProfile = prof.id,
+                                        podVolumeGb = prof.recommendedVolumeGb
+                                    )
+                                    volGbText = prof.recommendedVolumeGb.toString()
+                                },
+                                label = { Text("${prof.id.uppercase()} (${prof.recommendedVolumeGb}GB)") }
                             )
                         }
                     }
@@ -307,15 +313,22 @@ fun SettingsScreen(
                     )
                     SettingSwitchRow(
                         title = "Enable Google Drive Sync (rclone)",
-                        subtitle = "Passed to deploy-sdnext.sh on pod boot",
+                        subtitle = "Restores models/configs on boot & backs up outputs to Drive (pod disk still caches active models)",
                         checked = draft.driveEnabled,
                         onCheckedChange = { draft = draft.copy(driveEnabled = it) }
                     )
                     OutlinedTextField(
+                        value = draft.driveRoot,
+                        onValueChange = { draft = draft.copy(driveRoot = it) },
+                        label = { Text("Google Drive Root Folder (DRIVE_ROOT)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
                         value = draft.rcloneConfigB64,
                         onValueChange = { draft = draft.copy(rcloneConfigB64 = it) },
-                        label = { Text("RCLONE_CONFIG_B64 (optional)") },
-                        maxLines = 3,
+                        label = { Text("RCLONE_CONFIG_B64 or raw rclone.conf") },
+                        maxLines = 4,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
