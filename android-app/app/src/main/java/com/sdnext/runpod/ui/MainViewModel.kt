@@ -46,7 +46,9 @@ data class MainUiState(
     val isLoadingGallery: Boolean = false,
     val isSyncingGallery: Boolean = false,
     val statusBanner: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isTestingApiKey: Boolean = false,
+    val apiKeyTestStatus: String? = null
 ) {
     val activePod: RunPodPod?
         get() = pods.firstOrNull { it.id == config.activePodId }
@@ -118,11 +120,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveSettings(newConfig: AppConfig) {
-        vault.save(newConfig)
-        _uiState.update { it.copy(config = newConfig, errorMessage = null) }
+        val cleaned = newConfig.copy(
+            runpodApiKey = RunPodClient.sanitizeApiKey(newConfig.runpodApiKey),
+            hfToken = newConfig.hfToken.trim(),
+            civitaiToken = newConfig.civitaiToken.trim()
+        )
+        vault.save(cleaned)
+        _uiState.update { it.copy(config = cleaned, errorMessage = null, apiKeyTestStatus = null) }
         emitToast("Settings saved securely")
-        if (newConfig.runpodApiKey.isNotBlank()) {
+        if (cleaned.runpodApiKey.isNotBlank()) {
             refreshPods(false)
+        }
+    }
+
+    fun testRunPodKey(rawKey: String) {
+        val clean = RunPodClient.sanitizeApiKey(rawKey)
+        if (clean.isBlank()) {
+            _uiState.update { it.copy(apiKeyTestStatus = "Enter a RunPod API key first.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTestingApiKey = true, apiKeyTestStatus = null, errorMessage = null) }
+            runPod.verifyApiKey(clean)
+                .onSuccess { accountId ->
+                    _uiState.update { state ->
+                        val updatedConfig = state.config.copy(runpodApiKey = clean)
+                        vault.save(updatedConfig)
+                        state.copy(
+                            config = updatedConfig,
+                            isTestingApiKey = false,
+                            apiKeyTestStatus = "Connected (Account: $accountId)"
+                        )
+                    }
+                    emitToast("RunPod API key verified and saved")
+                    refreshPods(false)
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isTestingApiKey = false,
+                            apiKeyTestStatus = "Error: ${err.message ?: "Verification failed"}"
+                        )
+                    }
+                }
         }
     }
 

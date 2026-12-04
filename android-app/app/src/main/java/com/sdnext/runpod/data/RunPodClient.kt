@@ -328,21 +328,35 @@ class RunPodClient(
         }
     }
 
+    suspend fun verifyApiKey(apiKey: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = sanitizeApiKey(apiKey)
+            val root = executeGraphQl(clean, "{ myself { id } }", null)
+            val id = root["data"]?.jsonObject?.get("myself")?.jsonObject?.get("id")?.jsonPrimitive?.content.orEmpty()
+            require(id.isNotBlank()) { "Authenticated, but RunPod returned an empty account ID." }
+            id
+        }
+    }
+
     private fun executeGraphQl(apiKey: String, query: String, variables: JsonObject?): JsonObject {
-        require(apiKey.isNotBlank()) { "RUNPOD_API_KEY is empty. Add it in Settings." }
+        val cleanKey = sanitizeApiKey(apiKey)
+        require(cleanKey.isNotBlank()) { "RUNPOD_API_KEY is empty. Add it in Settings." }
         val payload = buildJsonObject {
             put("query", JsonPrimitive(query))
             if (variables != null) put("variables", variables)
         }
         val req = Request.Builder()
             .url(baseUrl)
-            .header("Authorization", "Bearer $apiKey")
+            .header("Authorization", "Bearer $cleanKey")
             .header("Content-Type", "application/json")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
+            if (resp.code == 401 || resp.code == 403) {
+                error("RunPod HTTP ${resp.code} Unauthorized — check your API key in Settings (use an active rpa_... / rp_... key with Read+Write / All permissions).")
+            }
             if (!resp.isSuccessful) {
                 error("RunPod HTTP ${resp.code}: ${body.take(300)}")
             }
@@ -358,6 +372,18 @@ class RunPodClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun sanitizeApiKey(raw: String): String {
+            var s = raw.trim()
+            if (s.startsWith("RUNPOD_API_KEY=", ignoreCase = true)) {
+                s = s.substringAfter('=').trim()
+            }
+            s = s.trim('"', '\'', ' ')
+            if (s.startsWith("Bearer ", ignoreCase = true)) {
+                s = s.substring(7).trim()
+            }
+            return s.replace(Regex("\\s+"), "")
+        }
 
         private val PRIORITY_ORDER = listOf(
             "NVIDIA GeForce RTX 4090",

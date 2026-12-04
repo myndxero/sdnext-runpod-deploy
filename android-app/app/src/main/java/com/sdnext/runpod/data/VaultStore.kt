@@ -33,7 +33,7 @@ class VaultStore(context: Context) {
             generatePassword().also { prefs.edit().putString("webdavPass", it).apply() }
         }
         return AppConfig(
-            runpodApiKey = prefs.getString("runpodApiKey", "").orEmpty(),
+            runpodApiKey = RunPodClient.sanitizeApiKey(prefs.getString("runpodApiKey", "").orEmpty()),
             hfToken = prefs.getString("hfToken", "").orEmpty(),
             civitaiToken = prefs.getString("civitaiToken", "").orEmpty(),
             gradioAuth = prefs.getString("gradioAuth", "").orEmpty(),
@@ -76,7 +76,7 @@ class VaultStore(context: Context) {
 
     fun save(config: AppConfig) {
         prefs.edit()
-            .putString("runpodApiKey", config.runpodApiKey.trim())
+            .putString("runpodApiKey", RunPodClient.sanitizeApiKey(config.runpodApiKey))
             .putString("hfToken", config.hfToken.trim())
             .putString("civitaiToken", config.civitaiToken.trim())
             .putString("gradioAuth", config.gradioAuth.trim())

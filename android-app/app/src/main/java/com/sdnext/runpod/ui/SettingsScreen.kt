@@ -10,16 +10,22 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -32,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.sdnext.runpod.data.CloudType
 import com.sdnext.runpod.data.GpuTier
@@ -47,6 +54,18 @@ fun SettingsScreen(
     var maxPriceText by remember(state.config) { mutableStateOf(state.config.maxUsdPerHr.toString()) }
     var idleMinText by remember(state.config) { mutableStateOf(state.config.idleShutdownMinutes.toString()) }
     var volGbText by remember(state.config) { mutableStateOf(state.config.podVolumeGb.toString()) }
+    var showRunpodKey by remember { mutableStateOf(false) }
+    var showHfToken by remember { mutableStateOf(false) }
+    var showCivitaiToken by remember { mutableStateOf(false) }
+
+    val saveAction = {
+        val finalConfig = draft.copy(
+            maxUsdPerHr = maxPriceText.toDoubleOrNull() ?: draft.maxUsdPerHr,
+            idleShutdownMinutes = idleMinText.toIntOrNull() ?: draft.idleShutdownMinutes,
+            podVolumeGb = volGbText.toIntOrNull() ?: draft.podVolumeGb
+        )
+        viewModel.saveSettings(finalConfig)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -67,14 +86,7 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Button(onClick = {
-                    val finalConfig = draft.copy(
-                        maxUsdPerHr = maxPriceText.toDoubleOrNull() ?: draft.maxUsdPerHr,
-                        idleShutdownMinutes = idleMinText.toIntOrNull() ?: draft.idleShutdownMinutes,
-                        podVolumeGb = volGbText.toIntOrNull() ?: draft.podVolumeGb
-                    )
-                    viewModel.saveSettings(finalConfig)
-                }) {
+                Button(onClick = saveAction) {
                     Icon(Icons.Default.Save, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
                     Text("Save")
@@ -89,16 +101,64 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = draft.runpodApiKey,
                         onValueChange = { draft = draft.copy(runpodApiKey = it) },
-                        label = { Text("RUNPOD_API_KEY (rp_...)") },
-                        visualTransformation = PasswordVisualTransformation(),
+                        label = { Text("RUNPOD_API_KEY (rpa_... or rp_...)") },
+                        visualTransformation = if (showRunpodKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showRunpodKey = !showRunpodKey }) {
+                                Icon(
+                                    imageVector = if (showRunpodKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showRunpodKey) "Hide key" else "Show key"
+                                )
+                            }
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Text(
+                        "Create in RunPod Settings -> API Keys with Read+Write or All permissions.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = { viewModel.testRunPodKey(draft.runpodApiKey) },
+                            enabled = !state.isTestingApiKey
+                        ) {
+                            if (state.isTestingApiKey) {
+                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Testing...")
+                            } else {
+                                Text("Test Key")
+                            }
+                        }
+                        state.apiKeyTestStatus?.let { status ->
+                            val isOk = status.startsWith("Connected", ignoreCase = true)
+                            Text(
+                                text = status,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isOk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
                     OutlinedTextField(
                         value = draft.hfToken,
                         onValueChange = { draft = draft.copy(hfToken = it) },
                         label = { Text("HF_TOKEN (for gated FLUX.1 / FLUX.3)") },
-                        visualTransformation = PasswordVisualTransformation(),
+                        visualTransformation = if (showHfToken) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showHfToken = !showHfToken }) {
+                                Icon(
+                                    imageVector = if (showHfToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showHfToken) "Hide token" else "Show token"
+                                )
+                            }
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -106,7 +166,15 @@ fun SettingsScreen(
                         value = draft.civitaiToken,
                         onValueChange = { draft = draft.copy(civitaiToken = it) },
                         label = { Text("CIVITAI_TOKEN (optional)") },
-                        visualTransformation = PasswordVisualTransformation(),
+                        visualTransformation = if (showCivitaiToken) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showCivitaiToken = !showCivitaiToken }) {
+                                Icon(
+                                    imageVector = if (showCivitaiToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showCivitaiToken) "Hide token" else "Show token"
+                                )
+                            }
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -258,6 +326,17 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
+            }
+        }
+
+        item {
+            Button(
+                onClick = saveAction,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Save, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Save Settings")
             }
         }
     }

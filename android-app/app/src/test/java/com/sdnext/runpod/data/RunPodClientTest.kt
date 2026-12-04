@@ -86,4 +86,37 @@ class RunPodClientTest {
         assertEquals(WebUiProbeState.BOOTING, client.probeWebUi(url))
         assertEquals(WebUiProbeState.READY, client.probeWebUi(url))
     }
+
+    @Test
+    fun `sanitizeApiKey strips env prefix quotes Bearer and whitespace`() {
+        assertEquals("rpa_ABC123", RunPodClient.sanitizeApiKey("  RUNPOD_API_KEY=\"Bearer rpa_ABC123\"\n"))
+        assertEquals("rp_XYZ", RunPodClient.sanitizeApiKey("'rp_XYZ '\t"))
+        assertEquals("rpa_123", RunPodClient.sanitizeApiKey("Bearer rpa_123"))
+    }
+
+    @Test
+    fun `verifyApiKey returns account id on 200 and clear message on 401`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"data":{"myself":{"id":"usr_test_42"}}}""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(401)
+                .setBody("""{"error":{}}""")
+        )
+
+        val ok = client.verifyApiKey("Bearer rpa_valid")
+        assertTrue(ok.isSuccess)
+        assertEquals("usr_test_42", ok.getOrNull())
+        val firstReq = server.takeRequest()
+        assertEquals("Bearer rpa_valid", firstReq.getHeader("Authorization"))
+
+        val fail = client.verifyApiKey("rpa_bad")
+        assertTrue(fail.isFailure)
+        val msg = fail.exceptionOrNull()?.message.orEmpty()
+        assertTrue("Expected friendly 401 message, got: $msg", msg.contains("401 Unauthorized"))
+        assertTrue("Expected permission hint, got: $msg", msg.contains("Read+Write"))
+    }
 }
