@@ -27,6 +27,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -35,14 +37,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
-import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FloatingActionButtonDefaults
@@ -109,6 +114,7 @@ private val BLOB_CAPTURE_JS = """
     })();
 """.trimIndent()
 
+@OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun WebUiScreen(
@@ -367,6 +373,9 @@ fun WebUiScreen(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { viewModel.openPodLogs() }) {
+                            Icon(Icons.Default.Terminal, contentDescription = "Pod Logs")
+                        }
                         IconButton(onClick = {
                             viewModel.updateConfig({ it.copy(desktopWebUiMode = !it.desktopWebUiMode) })
                         }) {
@@ -402,28 +411,44 @@ fun WebUiScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background.copy(alpha = 0.94f))
-                        .padding(24.dp),
+                        .background(MaterialTheme.colorScheme.background.copy(alpha = 0.96f))
+                        .padding(16.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
                     ) {
-                        CircularProgressIndicator()
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
+                            Text(
+                                when (state.webUiProbe) {
+                                    WebUiProbeState.UNREACHABLE -> "Connecting to RunPod Proxy..."
+                                    else -> "Pod Booting & Initializing SD.Next..."
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        val podStatusPart = state.activePod?.let { "Pod: ${it.desiredStatus} • " }.orEmpty()
                         Text(
-                            when (state.webUiProbe) {
-                                WebUiProbeState.UNREACHABLE -> "Connecting to RunPod Proxy..."
-                                else -> "Pod Booting & Initializing SD.Next..."
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            "deploy-sdnext.sh is installing PyTorch, extensions & models.\nElapsed: ${state.bootElapsedSec}s • Auto-checking every 5s",
+                            "${podStatusPart}Elapsed: ${state.bootElapsedSec}s • Auto-checking WebUI every 5s",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        state.currentPhaseSummary?.let { phase ->
+                            Text(
+                                phase,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         state.bootWarning?.let { warn ->
                             Surface(
                                 color = MaterialTheme.colorScheme.error.copy(alpha = 0.16f),
@@ -437,16 +462,35 @@ fun WebUiScreen(
                                 )
                             }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+                        MiniBootLogBox(
+                            lines = state.logLines,
+                            isStreaming = state.isLogStreaming,
+                            logStatus = state.logStatus,
+                            logError = state.logError,
+                            onExpandFullLogs = { viewModel.openPodLogs() },
+                            onReconnect = { viewModel.reconnectLogs() },
+                            height = if (isLandscape) 140.dp else 220.dp
+                        )
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             Button(onClick = { viewModel.forceReloadWebUi() }) {
                                 Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Check Now")
                             }
-                            OutlinedButton(onClick = { viewModel.selectTab(MainTab.GALLERY) }) {
-                                Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                            OutlinedButton(onClick = { viewModel.openPodLogs() }) {
+                                Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Gallery")
+                                Text("Full Logs")
+                            }
+                            OutlinedButton(onClick = { viewModel.selectTab(MainTab.PODS) }) {
+                                Icon(Icons.Default.Cloud, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Pods")
                             }
                             state.activePod?.takeIf { it.isRunning }?.let { pod ->
                                 OutlinedButton(onClick = { viewModel.stopPod(pod.id) }) {
@@ -468,6 +512,13 @@ fun WebUiScreen(
                         .padding(10.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    SmallFloatingActionButton(
+                        onClick = { viewModel.openPodLogs() },
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                        elevation = FloatingActionButtonDefaults.elevation(2.dp)
+                    ) {
+                        Icon(Icons.Default.Terminal, contentDescription = "Pod Logs")
+                    }
                     SmallFloatingActionButton(
                         onClick = {
                             viewModel.updateConfig({ it.copy(desktopWebUiMode = !it.desktopWebUiMode) })

@@ -10,6 +10,9 @@ import com.sdnext.runpod.data.GpuCandidate
 import com.sdnext.runpod.data.GpuTier
 import com.sdnext.runpod.data.MainTab
 import com.sdnext.runpod.data.ModelProfile
+import com.sdnext.runpod.data.PodLogEvent
+import com.sdnext.runpod.data.PodLogFilter
+import com.sdnext.runpod.data.PodLogLine
 import com.sdnext.runpod.data.RemoteMediaItem
 import com.sdnext.runpod.data.RunPodClient
 import com.sdnext.runpod.data.RunPodPod
@@ -48,12 +51,24 @@ data class MainUiState(
     val statusBanner: String? = null,
     val errorMessage: String? = null,
     val isTestingApiKey: Boolean = false,
-    val apiKeyTestStatus: String? = null
+    val apiKeyTestStatus: String? = null,
+    val logPodId: String = "",
+    val logLines: List<PodLogLine> = emptyList(),
+    val isLogStreaming: Boolean = false,
+    val logFilter: PodLogFilter = PodLogFilter.ALL,
+    val logStatus: String? = null,
+    val logError: String? = null,
+    val showLogsModal: Boolean = false,
+    val sdnextFileLog: String = "",
+    val isLoadingSdnextFileLog: Boolean = false
 ) {
     val activePod: RunPodPod?
         get() = pods.firstOrNull { it.id == config.activePodId }
             ?: pods.firstOrNull { it.isRunning }
             ?: pods.firstOrNull()
+
+    val currentPhaseSummary: String?
+        get() = RunPodClient.extractBootPhase(logLines)
 
     val resolvedWebUiUrl: String
         get() {
@@ -86,11 +101,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val toastEvents = _toastEvents.asSharedFlow()
 
     private var probeJob: Job? = null
+    private var logJob: Job? = null
+    private var podsAutoRefreshJob: Job? = null
+    private var logSeq = 0L
 
     init {
         val cfg = _uiState.value.config
         if (cfg.runpodApiKey.isNotBlank()) {
             refreshPods(autoJumpIfReady = false)
+            startPodsAutoRefresh()
         } else if (cfg.manualWebUiUrl.isNotBlank()) {
             selectTab(MainTab.WEBUI)
             startWebUiPolling()
@@ -100,10 +119,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectTab(tab: MainTab) {
         _uiState.update { it.copy(selectedTab = tab) }
         when (tab) {
-            MainTab.WEBUI -> startWebUiPolling()
-            MainTab.GALLERY -> refreshGallery()
-            MainTab.PODS -> if (_uiState.value.config.runpodApiKey.isNotBlank()) refreshPods(false)
-            MainTab.SETTINGS -> Unit
+            MainTab.WEBUI -> {
+                podsAutoRefreshJob?.cancel()
+                startWebUiPolling()
+                _uiState.value.activePod?.id?.let { ensureLogStreamForPod(it) }
+            }
+            MainTab.GALLERY -> {
+                podsAutoRefreshJob?.cancel()
+                refreshGallery()
+            }
+            MainTab.PODS -> {
+                if (_uiState.value.config.runpodApiKey.isNotBlank()) {
+                    refreshPods(false)
+                    startPodsAutoRefresh()
+                }
+            }
+            MainTab.SETTINGS -> podsAutoRefreshJob?.cancel()
+        }
+    }
+
+    private fun startPodsAutoRefresh() {
+        podsAutoRefreshJob?.cancel()
+        podsAutoRefreshJob = viewModelScope.launch {
+            while (isActive) {
+                delay(10_000)
+                val s = _uiState.value
+                if (s.selectedTab != MainTab.PODS || s.config.runpodApiKey.isBlank()) break
+                refreshPods(autoJumpIfReady = false, silent = true)
+            }
         }
     }
 
@@ -130,6 +173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         emitToast("Settings saved securely")
         if (cleaned.runpodApiKey.isNotBlank()) {
             refreshPods(false)
+            if (_uiState.value.selectedTab == MainTab.PODS) startPodsAutoRefresh()
         }
     }
 
@@ -170,14 +214,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(errorMessage = null) }
     }
 
-    fun refreshPods(autoJumpIfReady: Boolean = false) {
+    fun refreshPods(autoJumpIfReady: Boolean = false, silent: Boolean = false) {
         val apiKey = _uiState.value.config.runpodApiKey
         if (apiKey.isBlank()) {
             _uiState.update { it.copy(pods = emptyList(), isLoadingPods = false) }
             return
         }
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingPods = true, errorMessage = null) }
+            if (!silent) {
+                _uiState.update { it.copy(isLoadingPods = true, errorMessage = null) }
+            }
             runPod.fetchMyPods(apiKey)
                 .onSuccess { pods ->
                     _uiState.update { s ->
@@ -194,12 +240,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     val active = _uiState.value.activePod
+                    if (active != null) {
+                        ensureLogStreamForPod(active.id)
+                    }
                     if (active != null && active.isRunning) {
+                        val probe = runPod.probeWebUi(active.webUiUrl, _uiState.value.config.gradioAuth)
+                        _uiState.update { it.copy(webUiProbe = probe) }
+                        val statusSub = if (probe == WebUiProbeState.READY || probe == WebUiProbeState.AUTH_REQUIRED) {
+                            "$${String.format("%.2f", active.costPerHr)}/hr • Tap to open WebUI"
+                        } else {
+                            "$${String.format("%.2f", active.costPerHr)}/hr • Booting SD.Next"
+                        }
                         PodMonitorService.start(
                             getApplication(),
                             active.id,
                             "SD.Next • ${active.gpuDisplayName}",
-                            "$${String.format("%.2f", active.costPerHr)}/hr • Tap to open WebUI"
+                            statusSub
                         )
                         if (autoJumpIfReady) {
                             openPodInWebUi(active.id)
@@ -209,7 +265,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(isLoadingPods = false, errorMessage = err.message ?: "Failed to load pods") }
+                    _uiState.update {
+                        it.copy(
+                            isLoadingPods = false,
+                            errorMessage = if (silent) it.errorMessage else (err.message ?: "Failed to load pods")
+                        )
+                    }
                 }
         }
     }
@@ -285,6 +346,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             "SD.Next Booting • ${gpu.displayName}",
                             "$${String.format("%.2f", gpu.pricePerHr)}/hr • Installing stack"
                         )
+                        ensureLogStreamForPod(podId, forceRestart = true)
                         refreshPods(false)
                         startWebUiPolling()
                     }
@@ -310,6 +372,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openPodInWebUi(podId: String) {
+        podsAutoRefreshJob?.cancel()
         vault.setActivePodId(podId)
         _uiState.update {
             it.copy(
@@ -319,6 +382,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 bootElapsedSec = 0
             )
         }
+        ensureLogStreamForPod(podId)
         startWebUiPolling()
     }
 
@@ -542,8 +606,139 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _toastEvents.tryEmit(msg)
     }
 
+    fun openPodLogs(podId: String? = null) {
+        val targetId = podId?.takeIf { it.isNotBlank() } ?: _uiState.value.activePod?.id.orEmpty()
+        _uiState.update { it.copy(showLogsModal = true) }
+        if (targetId.isNotBlank()) {
+            ensureLogStreamForPod(targetId)
+        }
+        if (_uiState.value.logFilter == PodLogFilter.SDNEXT_FILE) {
+            fetchSdnextFileLog()
+        }
+    }
+
+    fun closePodLogs() {
+        _uiState.update { it.copy(showLogsModal = false) }
+    }
+
+    fun setLogFilter(filter: PodLogFilter) {
+        _uiState.update { it.copy(logFilter = filter) }
+        if (filter == PodLogFilter.SDNEXT_FILE) {
+            fetchSdnextFileLog()
+        }
+    }
+
+    fun clearLogLines() {
+        _uiState.update { it.copy(logLines = emptyList()) }
+    }
+
+    fun reconnectLogs() {
+        val targetId = _uiState.value.logPodId.ifBlank { _uiState.value.activePod?.id.orEmpty() }
+        if (targetId.isNotBlank()) {
+            ensureLogStreamForPod(targetId, forceRestart = true)
+        }
+        if (_uiState.value.logFilter == PodLogFilter.SDNEXT_FILE) {
+            fetchSdnextFileLog()
+        }
+    }
+
+    fun ensureLogStreamForPod(podId: String, forceRestart: Boolean = false) {
+        val apiKey = _uiState.value.config.runpodApiKey
+        if (podId.isBlank() || apiKey.isBlank()) return
+        val current = _uiState.value
+        if (!forceRestart && current.logPodId == podId && logJob?.isActive == true) {
+            return
+        }
+        logJob?.cancel()
+        val samePod = current.logPodId == podId
+        _uiState.update {
+            it.copy(
+                logPodId = podId,
+                logLines = if (samePod && !forceRestart) it.logLines else emptyList(),
+                sdnextFileLog = if (samePod && !forceRestart) it.sdnextFileLog else "",
+                isLogStreaming = true,
+                logError = null,
+                logStatus = "Connecting to RunPod logs..."
+            )
+        }
+        logJob = viewModelScope.launch {
+            runPod.streamPodLogs(apiKey = apiKey, podId = podId, source = null, tail = 300)
+                .collect { event ->
+                    when (event) {
+                        is PodLogEvent.Entry -> {
+                            val seqLine = event.line.copy(id = "${++logSeq}")
+                            _uiState.update { state ->
+                                val nextLines = (state.logLines + seqLine).takeLast(1500)
+                                val msg = seqLine.message
+                                val nextWarning = when {
+                                    msg.contains("container exited with code", ignoreCase = true) ||
+                                        msg.contains("SD.Next installer failed", ignoreCase = true) ||
+                                        msg.contains("PyTorch / CUDA verification failed", ignoreCase = true) -> {
+                                        "$msg — check Pod Logs for the cause."
+                                    }
+                                    else -> state.bootWarning
+                                }
+                                state.copy(
+                                    logLines = nextLines,
+                                    logError = null,
+                                    isLogStreaming = true,
+                                    bootWarning = nextWarning
+                                )
+                            }
+                        }
+                        is PodLogEvent.Status -> {
+                            _uiState.update { it.copy(logStatus = event.message) }
+                        }
+                        is PodLogEvent.Error -> {
+                            _uiState.update {
+                                it.copy(
+                                    logError = event.message,
+                                    isLogStreaming = !event.isAuthError
+                                )
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
+    fun fetchSdnextFileLog() {
+        val s = _uiState.value
+        val cfg = s.config
+        val targetPod = s.pods.firstOrNull { it.id == s.logPodId } ?: s.activePod
+        val davUrl = targetPod?.webDavUrl ?: s.resolvedWebDavUrl
+        if (davUrl.isBlank()) {
+            _uiState.update {
+                it.copy(sdnextFileLog = "No active pod WebDAV URL (port 7861) yet.")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingSdnextFileLog = true) }
+            webDav.fetchTextTail(davUrl, "sdnext.log", cfg.webdavUser, cfg.webdavPass)
+                .onSuccess { text ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingSdnextFileLog = false,
+                            sdnextFileLog = text.ifBlank { "(sdnext.log is currently empty)" }
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingSdnextFileLog = false,
+                            sdnextFileLog = "sdnext.log unavailable yet: ${err.message}\n(Note: port 7861 WebDAV starts once deploy-sdnext.sh finishes system deps.)"
+                        )
+                    }
+                }
+        }
+    }
+
     override fun onCleared() {
         probeJob?.cancel()
+        logJob?.cancel()
+        podsAutoRefreshJob?.cancel()
         super.onCleared()
     }
 }

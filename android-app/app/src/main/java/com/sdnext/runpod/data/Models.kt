@@ -126,3 +126,18 @@ data class RemoteMediaItem(
             it.endsWith(".mp4") || it.endsWith(".webm") || it.endsWith(".gif")
         }
 }
+
+enum class PodLogFilter(val id: String, val label: String) {
+    ALL("all", "All"),
+    CONTAINER("container", "Container"),
+    SYSTEM("system", "System"),
+    SDNEXT_FILE("sdnext_log", "sdnext.log")
+}
+
+data class PodLogLine(
+    val id: String,
+    val timestamp: String,
+    val source: String,
+    val message: String
+)
+

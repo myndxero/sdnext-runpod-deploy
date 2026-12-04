@@ -140,6 +140,41 @@ class WebDavClient(
         }
     }
 
+    suspend fun fetchTextTail(
+        baseUrl: String,
+        filePath: String,
+        user: String,
+        pass: String,
+        maxBytes: Long = 131_072L
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanBase = baseUrl.trimEnd('/')
+            val cleanPath = filePath.trimStart('/')
+            val url = "$cleanBase/$cleanPath"
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("Range", "bytes=-$maxBytes")
+                .get()
+            if (user.isNotBlank() || pass.isNotBlank()) {
+                reqBuilder.header("Authorization", Credentials.basic(user, pass))
+            }
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 404) error("$cleanPath not created on pod yet (404)")
+                if (resp.code == 416) return@use ""
+                if (!resp.isSuccessful && resp.code != 206) {
+                    error("WebDAV log read HTTP ${resp.code}")
+                }
+                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                val slice = if (bytes.size > maxBytes.toInt()) {
+                    bytes.copyOfRange(bytes.size - maxBytes.toInt(), bytes.size)
+                } else {
+                    bytes
+                }
+                String(slice, Charsets.UTF_8)
+            }
+        }
+    }
+
     fun resolveUrl(baseUrl: String, href: String): String {
         if (href.startsWith("http://") || href.startsWith("https://")) return href
         val cleanBase = baseUrl.trimEnd('/')

@@ -1,5 +1,7 @@
 package com.sdnext.runpod.data
 
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -118,5 +120,57 @@ class RunPodClientTest {
         val msg = fail.exceptionOrNull()?.message.orEmpty()
         assertTrue("Expected friendly 401 message, got: $msg", msg.contains("401 Unauthorized"))
         assertTrue("Expected permission hint, got: $msg", msg.contains("Read+Write"))
+    }
+
+    @Test
+    fun `stripAnsi parseSseLogData and extractBootPhase handle RunPod logs cleanly`() {
+        val rawJson = """{"source":"container","line":"\u001B[32m[INFO] [installer] Installing PyTorch\u001B[0m","ts":"2026-12-04T00:34:10.123456Z"}"""
+        val entry = client.parseSseLogData(rawJson, "evt-1")
+        assertEquals("evt-1", entry?.id)
+        assertEquals("00:34:10", entry?.timestamp)
+        assertEquals("container", entry?.source)
+        assertEquals("[INFO] [installer] Installing PyTorch", entry?.message)
+
+        val exitEntry = client.parseSseLogData("""{"source":"system","line":"container exited with code 4","ts":"2026-12-04T00:37:21Z"}""")
+        val lines = listOfNotNull(entry, exitEntry)
+        assertEquals("Error: container exited with code 4", RunPodClient.extractBootPhase(lines))
+    }
+
+    @Test
+    fun `streamPodLogs parses SSE stream and stops on 403 auth error`() = runTest {
+        val sseClient = RunPodClient(
+            baseUrl = server.url("/graphql").toString(),
+            logsBaseUrl = server.url("/v2").toString()
+        )
+        val sseBody = buildString {
+            append("id: evt-1\n")
+            append("data: {\"source\":\"system\",\"line\":\"start container\",\"ts\":\"2026-12-04T00:34:06Z\"}\n\n")
+            append("id: evt-2\n")
+            append("data: {\"source\":\"container\",\"line\":\"[INFO] [repo] Cloning SD.Next\",\"ts\":\"2026-12-04T00:34:09Z\"}\n\n")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(sseBody)
+        )
+
+        val events = sseClient.streamPodLogs("rpa_key", "pod_abc", tail = 50)
+            .take(3)
+            .toList()
+
+        val entries = events.filterIsInstance<PodLogEvent.Entry>().map { it.line }
+        assertEquals(2, entries.size)
+        assertEquals("system", entries[0].source)
+        assertEquals("start container", entries[0].message)
+        assertEquals("container", entries[1].source)
+        assertEquals("[INFO] [repo] Cloning SD.Next", entries[1].message)
+
+        server.enqueue(MockResponse().setResponseCode(403).setBody("Forbidden"))
+        val authEvents = mutableListOf<PodLogEvent>()
+        sseClient.streamPodLogs("rpa_bad", "pod_abc").collect { authEvents += it }
+        val err = authEvents.filterIsInstance<PodLogEvent.Error>().first()
+        assertTrue(err.isAuthError)
+        assertTrue(err.message.contains("403"))
     }
 }

@@ -24,5 +24,5 @@ cd android-app
 ./gradlew testDebugUnitTest assembleDebug
 ```
 
-Output APK: `android-app/app/build/outputs/apk/debug/SDNextRunPod-v<versionName>-debug.apk` (currently `SDNextRunPod-v1.0.3-debug.apk`).
+Output APK: `android-app/app/build/outputs/apk/debug/SDNextRunPod-v<versionName>-debug.apk` (currently `SDNextRunPod-v1.0.4-debug.apk`).
 

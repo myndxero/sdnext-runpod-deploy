@@ -1,5 +1,8 @@
 package com.sdnext.runpod.data
 
+import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -45,5 +48,29 @@ class WebDavClientTest {
         assertTrue(items[1].isImage)
         assertEquals("00001-flux-sample.png", items[1].name)
         assertEquals(1245184L, items[1].sizeBytes)
+    }
+
+    @Test
+    fun `fetchTextTail reads partial log content and reports 404 cleanly`() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(MockResponse().setResponseCode(206).setBody("INFO SD.Next starting\nERROR CUDA failure"))
+            server.enqueue(MockResponse().setResponseCode(404))
+
+            val baseUrl = server.url("/").toString()
+            val ok = client.fetchTextTail(baseUrl, "sdnext.log", "sdnext", "pass")
+            assertTrue(ok.isSuccess)
+            assertTrue(ok.getOrThrow().contains("ERROR CUDA failure"))
+
+            val req = server.takeRequest()
+            assertEquals("bytes=-131072", req.getHeader("Range"))
+
+            val missing = client.fetchTextTail(baseUrl, "sdnext.log", "sdnext", "pass")
+            assertTrue(missing.isFailure)
+            assertTrue(missing.exceptionOrNull()?.message.orEmpty().contains("not created on pod yet"))
+        } finally {
+            server.shutdown()
+        }
     }
 }

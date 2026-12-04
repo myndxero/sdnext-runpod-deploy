@@ -51,6 +51,7 @@ import com.sdnext.runpod.data.MainTab
 import com.sdnext.runpod.ui.GalleryScreen
 import com.sdnext.runpod.ui.MainUiState
 import com.sdnext.runpod.ui.MainViewModel
+import com.sdnext.runpod.ui.PodLogDialog
 import com.sdnext.runpod.ui.PodsScreen
 import com.sdnext.runpod.ui.SDNextRunPodTheme
 import com.sdnext.runpod.ui.SettingsScreen
@@ -203,6 +204,10 @@ private fun AdaptiveAppShell(
                 }
             }
         }
+    }
+
+    if (state.showLogsModal) {
+        PodLogDialog(state = state, viewModel = viewModel)
     }
 }
 

@@ -1,6 +1,14 @@
 package com.sdnext.runpod.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -15,6 +23,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Call
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -22,11 +31,23 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
 
+sealed interface PodLogEvent {
+    data class Entry(val line: PodLogLine) : PodLogEvent
+    data class Status(val message: String) : PodLogEvent
+    data class Error(val message: String, val isAuthError: Boolean = false) : PodLogEvent
+}
+
 class RunPodClient(
     private val baseUrl: String = "https://api.runpod.io/graphql",
-    private val httpClient: OkHttpClient = defaultHttpClient()
+    private val httpClient: OkHttpClient = defaultHttpClient(),
+    private val logsBaseUrl: String = "https://api.runpod.io/v2"
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val streamingHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     suspend fun fetchMyPods(apiKey: String): Result<List<RunPodPod>> = withContext(Dispatchers.IO) {
         runCatching {
@@ -338,6 +359,153 @@ class RunPodClient(
         }
     }
 
+    fun streamPodLogs(
+        apiKey: String,
+        podId: String,
+        source: String? = null,
+        tail: Int = 250
+    ): Flow<PodLogEvent> = flow {
+        val cleanKey = sanitizeApiKey(apiKey)
+        if (cleanKey.isBlank() || podId.isBlank()) {
+            emit(PodLogEvent.Error("Missing RunPod API key or pod ID."))
+            return@flow
+        }
+
+        val ctx = currentCoroutineContext()
+        var activeCall: Call? = null
+        val completionHandle = ctx[Job]?.invokeOnCompletion { activeCall?.cancel() }
+        try {
+            var lastEventId = ""
+            val cleanBase = logsBaseUrl.trimEnd('/')
+            var attempt = 0
+            while (ctx.isActive) {
+                val params = mutableListOf<String>()
+                if (!source.isNullOrBlank() && source != "all") {
+                    params += "source=$source"
+                }
+                if (lastEventId.isBlank()) {
+                    params += "tail=${tail.coerceIn(0, 5000)}"
+                }
+                val url = buildString {
+                    append("$cleanBase/pods/$podId/logs")
+                    if (params.isNotEmpty()) append("?").append(params.joinToString("&"))
+                }
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $cleanKey")
+                    .header("Accept", "text/event-stream")
+                    .header("Cache-Control", "no-cache")
+                    .get()
+                if (lastEventId.isNotBlank()) {
+                    reqBuilder.header("Last-Event-ID", lastEventId)
+                }
+
+                val call = streamingHttpClient.newCall(reqBuilder.build())
+                activeCall = call
+                try {
+                    call.execute().use { resp ->
+                        if (resp.code == 401 || resp.code == 403) {
+                            emit(
+                                PodLogEvent.Error(
+                                    "RunPod logs HTTP ${resp.code} — API key needs REST v2 / Pods Read access (or check sdnext.log tab via WebDAV).",
+                                    isAuthError = true
+                                )
+                            )
+                            return@flow
+                        }
+                        if (!resp.isSuccessful) {
+                            val errBody = resp.body?.string().orEmpty().take(200)
+                            emit(
+                                PodLogEvent.Error("Log stream HTTP ${resp.code}: ${errBody.ifBlank { resp.message }}")
+                            )
+                            if (resp.code in 400..499 && resp.code != 408 && resp.code != 429) {
+                                return@flow
+                            }
+                        } else {
+                            attempt = 0
+                            emit(PodLogEvent.Status("Streaming live container & system logs"))
+                            val bodySource = resp.body?.source()
+                            var currentId = ""
+                            val dataBuf = StringBuilder()
+
+                            suspend fun flushEvent() {
+                                if (dataBuf.isNotEmpty()) {
+                                    parseSseLogData(dataBuf.toString(), currentId)?.let { entry ->
+                                        if (entry.id.isNotBlank()) lastEventId = entry.id
+                                        emit(PodLogEvent.Entry(entry))
+                                    }
+                                    dataBuf.clear()
+                                }
+                                currentId = ""
+                            }
+
+                            while (ctx.isActive && bodySource != null) {
+                                val rawLine = bodySource.readUtf8Line() ?: break
+                                when {
+                                    rawLine.isEmpty() -> flushEvent()
+                                    rawLine.startsWith("id:") -> {
+                                        if (dataBuf.isNotEmpty()) flushEvent()
+                                        currentId = rawLine.substring(3).trim()
+                                    }
+                                    rawLine.startsWith("data:") -> {
+                                        if (dataBuf.isNotEmpty()) dataBuf.append('\n')
+                                        dataBuf.append(rawLine.substring(5).trimStart())
+                                    }
+                                }
+                            }
+                            flushEvent()
+                            if (ctx.isActive) {
+                                emit(PodLogEvent.Status("Stream ended — reconnecting..."))
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (!ctx.isActive) break
+                    emit(PodLogEvent.Status("Reconnecting log stream (${e.message ?: "waiting"})..."))
+                } finally {
+                    activeCall = null
+                }
+                if (!ctx.isActive) break
+                attempt++
+                delay((2000L * attempt).coerceAtMost(8000L))
+            }
+        } finally {
+            activeCall?.cancel()
+            completionHandle?.dispose()
+        }
+    }.flowOn(Dispatchers.IO)
+
+    internal fun parseSseLogData(dataJson: String, eventId: String = ""): PodLogLine? {
+        val trimmed = dataJson.trim()
+        if (trimmed.isEmpty()) return null
+        return runCatching {
+            val obj = json.parseToJsonElement(trimmed).jsonObject
+            val rawLine = obj["line"]?.jsonPrimitive?.content
+                ?: obj["message"]?.jsonPrimitive?.content
+                ?: trimmed
+            val cleanLine = stripAnsi(rawLine).trimEnd('\r', '\n')
+            val src = obj["source"]?.jsonPrimitive?.content?.ifBlank { "container" } ?: "container"
+            val ts = obj["ts"]?.jsonPrimitive?.content
+                ?: obj["timestamp"]?.jsonPrimitive?.content
+                ?: ""
+            PodLogLine(
+                id = eventId.ifBlank { ts },
+                timestamp = formatLogTimestamp(ts),
+                source = src,
+                message = cleanLine
+            )
+        }.getOrElse {
+            PodLogLine(
+                id = eventId,
+                timestamp = "",
+                source = "container",
+                message = stripAnsi(trimmed)
+            )
+        }
+    }
+
     private fun executeGraphQl(apiKey: String, query: String, variables: JsonObject?): JsonObject {
         val cleanKey = sanitizeApiKey(apiKey)
         require(cleanKey.isNotBlank()) { "RUNPOD_API_KEY is empty. Add it in Settings." }
@@ -372,6 +540,40 @@ class RunPodClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val ANSI_REGEX = Regex("\u001B\\[[0-9;]*[a-zA-Z]")
+        private val TIME_PART_REGEX = Regex("T(\\d{2}:\\d{2}:\\d{2})")
+        private val DEPLOY_STAGE_REGEX = Regex("""\[(?:INFO|WARN|ERROR|DEBUG)\s*]\s*\[([^\]]+)]\s*(.+)""")
+
+        fun stripAnsi(raw: String): String = raw.replace(ANSI_REGEX, "")
+
+        fun formatLogTimestamp(ts: String): String {
+            if (ts.isBlank()) return ""
+            return TIME_PART_REGEX.find(ts)?.groupValues?.getOrNull(1) ?: ts.take(19)
+        }
+
+        fun extractBootPhase(lines: List<PodLogLine>): String? {
+            if (lines.isEmpty()) return null
+            val recent = lines.asReversed()
+            for (entry in recent) {
+                val msg = entry.message.trim()
+                if (msg.isBlank()) continue
+                if (msg.contains("Running on local URL", ignoreCase = true) ||
+                    msg.contains("Startup time:", ignoreCase = true)
+                ) {
+                    return "SD.Next UI ready"
+                }
+                if (msg.contains("container exited with code", ignoreCase = true)) {
+                    return "Error: $msg"
+                }
+                DEPLOY_STAGE_REGEX.find(msg)?.let { m ->
+                    val stage = m.groupValues[1].trim()
+                    val text = m.groupValues[2].trim()
+                    return "[$stage] $text"
+                }
+                return if (entry.source == "system") "System: $msg" else msg
+            }
+            return null
+        }
 
         fun sanitizeApiKey(raw: String): String {
             var s = raw.trim()

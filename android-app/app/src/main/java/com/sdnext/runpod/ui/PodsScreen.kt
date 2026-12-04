@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -282,6 +283,7 @@ fun PodsScreen(
 
         items(state.pods, key = { it.id }) { pod ->
             val busy = state.podActionInFlightId == pod.id
+            val isActive = state.activePod?.id == pod.id
             Card {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -315,10 +317,54 @@ fun PodsScreen(
                         val utilText = pod.gpuUtilPercent?.let { "GPU ${it}%" } ?: "GPU active"
                         val memText = pod.memoryUtilPercent?.let { " • VRAM ${it}%" } ?: ""
                         val mins = pod.uptimeSeconds / 60
+                        val secs = pod.uptimeSeconds % 60
+                        val uptimeStr = if (mins > 0) "${mins}m ${secs}s" else "${secs}s"
+                        val webUiBadge = if (isActive) {
+                            when (state.webUiProbe) {
+                                com.sdnext.runpod.data.WebUiProbeState.READY,
+                                com.sdnext.runpod.data.WebUiProbeState.AUTH_REQUIRED -> " • WebUI READY"
+                                com.sdnext.runpod.data.WebUiProbeState.BOOTING -> " • WebUI Booting..."
+                                com.sdnext.runpod.data.WebUiProbeState.UNREACHABLE -> " • Proxy connecting..."
+                                com.sdnext.runpod.data.WebUiProbeState.IDLE -> ""
+                            }
+                        } else ""
                         Text(
-                            "Uptime: ${mins}m • $utilText$memText",
+                            "Uptime: $uptimeStr • $utilText$memText$webUiBadge",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (webUiBadge.contains("READY")) MaterialTheme.colorScheme.tertiary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    if (isActive && state.bootWarning != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.16f),
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Text(
+                                state.bootWarning,
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
+                    } else if (isActive && state.currentPhaseSummary != null) {
+                        Text(
+                            "Activity: ${state.currentPhaseSummary}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    if (isActive && (pod.isRunning || state.logPodId == pod.id)) {
+                        MiniBootLogBox(
+                            lines = state.logLines,
+                            isStreaming = state.isLogStreaming,
+                            logStatus = state.logStatus,
+                            logError = state.logError,
+                            onExpandFullLogs = { viewModel.openPodLogs(pod.id) },
+                            onReconnect = { viewModel.reconnectLogs() },
+                            height = 135.dp
                         )
                     }
 
@@ -328,6 +374,13 @@ fun PodsScreen(
                                 Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Open SD.Next UI")
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.openPodLogs(pod.id) }
+                            ) {
+                                Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Logs")
                             }
                             OutlinedButton(
                                 onClick = { viewModel.stopPod(pod.id) },
@@ -345,6 +398,13 @@ fun PodsScreen(
                                 Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Start")
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.openPodLogs(pod.id) }
+                            ) {
+                                Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Logs")
                             }
                         }
                         AssistChip(
