@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 ###############################################################################
-# deploy-sdnext.sh — v3.3.1 (2026 Production Edition)
+# deploy-sdnext.sh — v3.3.2 (2026 Production Edition)
 #
 # End-to-end automated deployment, front-end GPU provisioning, Google Drive &
 # Phone Storage integration, Android (Termux + Native Linux Terminal) support,
@@ -61,7 +61,7 @@
 set -Euo pipefail
 IFS=$' \t\n'
 
-SCRIPT_VERSION="3.3.1"
+SCRIPT_VERSION="3.3.2"
 
 # Source RunPod container environment variables if present (when invoked via SSH/cron)
 if [[ -f /etc/rp_environment ]]; then
@@ -1582,8 +1582,12 @@ run_installer() {
 
   # Write runner to a file so retry() can re-execute cleanly without losing heredoc stdin
   local installer_py="${WORKSPACE_DIR}/tmp/run_sdnext_installer.py"
+  mkdir -p "$(dirname "$installer_py")"
   cat >"$installer_py" <<'PYEOF'
-import sys
+import os, sys
+sdnext_dir = os.getcwd()
+if sdnext_dir not in sys.path:
+    sys.path.insert(0, sdnext_dir)
 import launch, installer
 
 launch.args = launch.init_args()
