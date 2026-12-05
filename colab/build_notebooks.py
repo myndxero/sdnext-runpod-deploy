@@ -8,6 +8,8 @@ import json, pathlib
 
 here = pathlib.Path(__file__).parent
 script = (here / "colab-sdnext.sh").read_text()
+import re as _re
+VERSION = _re.search(r'SCRIPT_VERSION="([^"]+)"', script).group(1)
 
 FACETS = {
     "sdxl": "SDXL (~7 GB)",
@@ -67,6 +69,12 @@ from IPython.display import display, HTML
 
 PORT = int(os.environ.get("PORT", "7860"))
 
+# Guard: the script file lives on the runtime, so re-running only this cell would reuse a stale copy.
+_want = "__SCRIPT_VERSION__"
+_have = open("colab-sdnext.sh").read() if os.path.exists("colab-sdnext.sh") else ""
+if f'SCRIPT_VERSION="{_want}"' not in _have:
+    raise SystemExit("colab-sdnext.sh is missing or stale. Run the %%writefile cell above first (Runtime > Run all).")
+
 def ready():
     try:
         urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=1)
@@ -113,7 +121,7 @@ for facet, desc in FACETS.items():
         cell("code", DRIVE),
         cell("code", config(facet)),
         cell("code", "%%writefile colab-sdnext.sh\n" + script),
-        cell("code", LAUNCH),
+        cell("code", LAUNCH.replace("__SCRIPT_VERSION__", VERSION)),
     ]
     nb = {"cells": cells,
           "metadata": {"accelerator": "GPU", "colab": {"provenance": []},
