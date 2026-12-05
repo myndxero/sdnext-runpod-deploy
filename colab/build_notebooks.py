@@ -45,7 +45,7 @@ if not os.environ.get("GRADIO_AUTH"):
         open(af, "w").write("sdnext:" + secrets.token_urlsafe(12))
     os.environ["GRADIO_AUTH"] = open(af).read().strip()
 _u, _p = os.environ["GRADIO_AUTH"].split(":", 1)
-print(f"UI/API login  ->  username: {_u}   password: {_p}")
+print(f"UI/API login  ->  username: {{_u}}   password: {{_p}}")
 '''
     if facet == "flux":
         c += '''
