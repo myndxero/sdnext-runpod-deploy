@@ -49,6 +49,7 @@ set -Eeuo pipefail
 : "${SDNEXT_COMMIT:=}"                  # pin SD.next to an exact commit (reproducible)
 : "${EXTENSIONS:=0}"                    # 1 = install a small extension set (adetailer, upscale, tagcomplete, images-browser)
 : "${SHOW_PASSWORD:=0}"
+: "${DOWNLOAD_ONLY:=0}"                  # 1 = only fetch this facet's models into the Drive library, then exit (no GPU/install)
 
 log() { printf '[%(%H:%M:%S)T] %s\n' -1 "$*"; }
 die() { log "ERROR: $*"; exit 1; }
@@ -75,8 +76,10 @@ esac
 log "facet=$FACET work=$WORK_DIR drive=${DRIVE_DIR:-none}"
 
 # --- preflight ---------------------------------------------------------------
+if [[ "$DOWNLOAD_ONLY" != 1 ]]; then
 command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader \
   || die "no GPU: Runtime > Change runtime type > T4 GPU"
+fi
 [[ -z "$SHARED_DIR" && -n "$DRIVE_DIR" ]] && SHARED_DIR="$(dirname "$DRIVE_DIR")/shared"
 [[ -n "$DRIVE_DIR" && "$MODELS_ON_DRIVE" == 1 ]] && MIN_FREE_GB=15   # models don't use local disk
 free_gb=$(df -BG --output=avail "$WORK_DIR" | tail -1 | tr -dc '0-9')
@@ -94,6 +97,13 @@ fi
 $SUDO apt-get install -y -qq aria2 >/dev/null 2>&1 || true
 
 # --- clone + install -----------------------------------------------------------
+mkdir -p "$SDNEXT_DIR"
+VENV="$SDNEXT_DIR/venv"; HF_BIN="$VENV/bin/hf"
+if [[ "$DOWNLOAD_ONLY" == 1 ]]; then
+  log "DOWNLOAD_ONLY: skipping SD.next install"
+  python3 -m pip install -q -U "huggingface_hub[cli]" hf_transfer
+  HF_BIN="$(command -v hf || command -v huggingface-cli)"
+else
 if [[ ! -d "$SDNEXT_DIR/.git" ]]; then
   log "cloning SD.next"
   git clone --depth 1 --branch "$SDNEXT_BRANCH" "$SDNEXT_REPO" "$SDNEXT_DIR"
@@ -113,6 +123,7 @@ if [[ ! -f "$VENV/.installed" ]]; then
   "$VENV/bin/python" -m pip install -q -U "huggingface_hub[cli]" hf_transfer
   touch "$VENV/.installed"
 fi
+fi  # DOWNLOAD_ONLY
 
 # --- optional extensions (installed by SD.next on startup) -------------------------
 if [[ "$EXTENSIONS" == 1 ]]; then
@@ -172,11 +183,13 @@ for m in "${MODELS[@]}"; do
   else
     args=("$src" --local-dir "$dest")
     [[ -n "$inc" ]] && { for p in $inc; do args+=(--include "$p"); done; }
-    ok=0; for try in 1 2 3; do "$VENV/bin/hf" download "${args[@]}" && { ok=1; break; }; log "retry $try for $id"; sleep 5; done
+    ok=0; for try in 1 2 3; do "$HF_BIN" download "${args[@]}" && { ok=1; break; }; log "retry $try for $id"; sleep 5; done
     (( ok )) || log "WARN: $id failed after retries; rerun to resume"
   fi
 done
 for u in $MODEL_URLS; do fetch_file "$u" "$SDNEXT_DIR/models/Stable-diffusion/$(basename "${u%%\?*}")" || log "WARN: $u failed"; done
+
+[[ "$DOWNLOAD_ONLY" == 1 ]] && { log "library updated: ${SHARED_DIR:-$SDNEXT_DIR/models}"; exit 0; }
 
 # --- first-boot default settings -------------------------------------------------
 # Seeded ONLY if no config.json exists (a Drive-restored one always wins).

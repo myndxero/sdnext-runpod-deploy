@@ -189,3 +189,9 @@ UI + API and prints it in the config cell's output. A `GRADIO_AUTH` secret overr
 - Qwen-Image (20B) may not fit ~12 GB system RAM; Wan 2.2 5B is tight on a T4.
 - Free Colab can disconnect or be restricted for SD web UIs; each session reinstalls (~10 min).
 - Some model licenses restrict commercial use; check each model card.
+
+### Hosting the default models on Drive
+Run `colab/sdnext_seed_models.ipynb` once (CPU runtime is fine). It downloads every
+default model (~163 GB: sdxl, flux, qwen, ltx, wan21, wan22, cogvideox) into
+`My Drive/SDNext/shared/models`; the other notebooks then reuse them with no downloads.
+It is resumable; edit `FACETS` to choose a subset.

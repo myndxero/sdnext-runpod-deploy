@@ -121,3 +121,38 @@ for facet, desc in FACETS.items():
           "nbformat": 4, "nbformat_minor": 0}
     (here / f"sdnext_{facet}.ipynb").write_text(json.dumps(nb, indent=1))
     print("wrote", f"sdnext_{facet}.ipynb")
+
+
+# --- one-time "seed the Drive model library" notebook (CPU runtime is enough) ---
+SEED_CFG = """import os
+os.environ.update(DRIVE_DIR="/content/drive/MyDrive/SDNext/colab", MODELS_ON_DRIVE="1", DOWNLOAD_ONLY="1")
+# Edit: which facets to download into My Drive/SDNext/shared/models (sizes in GB: sdxl 7, flux 4.5, qwen 45,
+# video-ltx 29, video-wan21 29, video-wan22 34, video-cogvideox 14; ~163 GB total)
+FACETS = ["sdxl", "flux", "qwen", "video-ltx", "video-wan21", "video-wan22", "video-cogvideox"]
+FLUX_DEV = False    # True = also gated FLUX.1-dev (24 GB; needs HF_TOKEN secret + license accepted)
+try:
+    from google.colab import userdata
+    os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
+except Exception:
+    pass
+os.environ["FLUX_DEV"] = "1" if FLUX_DEV else "0"
+"""
+SEED_RUN = """import subprocess
+for f in FACETS:
+    print(f"\\n===== {f} =====")
+    r = subprocess.run(["bash", "colab-sdnext.sh"], env={**os.environ, "FACET": f})
+    print("exit", r.returncode)
+"""
+cells = [
+    cell("markdown", "# Seed the Drive model library (run once)\nDownloads every default model into "
+         "`My Drive/SDNext/shared/models` so later notebooks never download them again. "
+         "Works on a **CPU runtime** (no GPU needed); resumable, so rerun if it stops."),
+    cell("code", DRIVE),
+    cell("code", SEED_CFG),
+    cell("code", "%%writefile colab-sdnext.sh\n" + script),
+    cell("code", SEED_RUN),
+]
+nb = {"cells": cells, "metadata": {"colab": {"provenance": []}, "kernelspec": {"name": "python3", "display_name": "Python 3"}},
+      "nbformat": 4, "nbformat_minor": 0}
+(here / "sdnext_seed_models.ipynb").write_text(json.dumps(nb, indent=1))
+print("wrote sdnext_seed_models.ipynb")
