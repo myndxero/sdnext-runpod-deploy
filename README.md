@@ -145,11 +145,16 @@ Run `./deploy-sdnext.sh --phone-setup-guide` anytime for full details.
 Colab's ~80 GB disk / 16 GB VRAM: `sdnext_sdxl`, `sdnext_flux`, `sdnext_qwen`
 (experimental, needs quantization + offload), `sdnext_video` (Wan 2.2 5B).
 Open a notebook from GitHub in Colab, run the cells, and open the printed
-cloudflared URL. Outputs/settings persist to `MyDrive/SDNext-Colab`. Everything else
+cloudflared URL. Outputs/settings persist to `MyDrive/SDNext/colab`. Everything else
 is ephemeral, so each session reinstalls (~10 min). See `colab/colab-sdnext.sh`.
 
 First boot seeds a T4-friendly `config.json` per facet (FP16, VAE tiling/slicing,
 offload, default model). It is written only if no config exists, so settings
 restored from Drive are never overwritten. Put extra overrides in
-`MyDrive/SDNext-Colab/defaults.json` (merged on top). Setting key names are
+`MyDrive/SDNext/colab/defaults.json` (merged on top). Setting key names are
 unverified against current SD.next; unknown keys are harmless, fix in the UI.
+
+### Drive layout
+One root folder, `My Drive/SDNext/`, split per environment: `colab/` (notebooks),
+`runpod/` (deploy-sdnext.sh, `DRIVE_ROOT=SDNext/runpod`), and `local/` (reserved
+for running SD.next on your own machine).

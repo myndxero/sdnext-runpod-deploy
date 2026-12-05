@@ -141,7 +141,7 @@ if [[ -n "${HF_HUB_ENABLE_HF_TRANSFER:-}" ]]; then _HF_TRANSFER_WAS_SET=1; fi
 # Google Drive Integration (rclone)
 : "${DRIVE_ENABLED:=1}"
 : "${DRIVE_REMOTE:=gdrive}"
-: "${DRIVE_ROOT:=SDNext}"
+: "${DRIVE_ROOT:=SDNext/runpod}"
 : "${DRIVE_SYNC_MINUTES:=15}"
 : "${DRIVE_MOUNT_MODE:=sync}"                    # sync (bidirectional copy) | mount (FUSE mount) | hybrid
 : "${DRIVE_SYNC_LORAS:=1}"                       # 1 = also restore/backup models/Lora, embeddings, wildcards
