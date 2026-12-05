@@ -17,7 +17,7 @@
 #   video  Wan 2.2 TI2V 5B (diffusers)              ~25 GB   (short clips)
 #
 # Env knobs: FACET, HF_TOKEN, PORT(7860), WORK_DIR(/content),
-#   DRIVE_DIR (e.g. /content/drive/MyDrive/SDNext: outputs + config persist
+#   DRIVE_DIR (e.g. /content/drive/MyDrive/SDNext-Colab: outputs + config persist
 #   there), MODELS_ON_DRIVE=1 (cache models on Drive; needs enough Drive
 #   quota, slower), DEFAULTS_JSON (extra settings merged into the seeded
 #   config; default: $DRIVE_DIR/defaults.json if present), TUNNEL=cloudflared|none, EXTRA_ARGS, MODEL_URLS.
