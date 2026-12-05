@@ -172,5 +172,5 @@ through Colab's port proxy (`serve_kernel_port_as_window`), reachable only by
 your signed-in Google account. Use **Runtime > Run all**; after the one-time
 Drive permission popup it installs and opens the page itself (allow popups).
 Optional Colab Secrets: `HF_TOKEN` (gated models), `GRADIO_AUTH` (`user:pass`,
-applied to UI + API). Set `TUNNEL=cloudflared` for a public link instead.
+applied to UI + API). `TUNNEL` defaults to `both` (private window + public cloudflared link, auto-opened); set `colab` for private only, `cloudflared` for public only. The public link needs `GRADIO_AUTH` to be safe.
 Regenerate notebooks after editing the script: `python3 colab/build_notebooks.py`.

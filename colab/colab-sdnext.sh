@@ -21,7 +21,7 @@
 #   there), MODELS_ON_DRIVE=1 (default: models stored in the shared Drive library
 #   SDNext/shared/models, downloaded once, reused by every facet/session),
 #   SHARED_DIR, DEFAULTS_JSON (extra settings merged into the seeded
-#   config; default: $DRIVE_DIR/defaults.json if present), TUNNEL=colab|cloudflared|none, EXTRA_ARGS, MODEL_URLS.
+#   config; default: $DRIVE_DIR/defaults.json if present), TUNNEL=colab|cloudflared|both|none, EXTRA_ARGS, MODEL_URLS.
 #   GRADIO_AUTH ("user:pass": protects UI + API; notebooks prompt for it).
 # The notebook mounts Drive for you; this script only reads DRIVE_DIR.
 ###############################################################################
@@ -37,7 +37,7 @@ set -Eeuo pipefail
 : "${DRIVE_DIR:=}"
 : "${MODELS_ON_DRIVE:=1}"                 # models live in the shared Drive library
 : "${SHARED_DIR:=}"                        # default: <parent of DRIVE_DIR>/shared
-: "${TUNNEL:=colab}"                       # colab (private, via notebook) | cloudflared (public URL) | none
+: "${TUNNEL:=colab}"                       # colab (private, via notebook) | cloudflared (public URL) | both | none
 : "${EXTRA_ARGS:=}"
 : "${MODEL_URLS:=}"
 : "${FLUX_DEV:=0}"
@@ -178,7 +178,7 @@ PY
 fi
 
 # --- tunnel --------------------------------------------------------------------
-if [[ "$TUNNEL" == cloudflared ]]; then
+if [[ "$TUNNEL" == cloudflared || "$TUNNEL" == both ]]; then
   [[ -x /tmp/cloudflared ]] || curl -fsSL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
   chmod +x /tmp/cloudflared
   nohup /tmp/cloudflared tunnel --url "http://localhost:${PORT}" --no-autoupdate >/tmp/cloudflared.log 2>&1 &

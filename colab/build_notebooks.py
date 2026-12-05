@@ -25,7 +25,7 @@ os.environ.update(
     FACET="{facet}",
     DRIVE_DIR="/content/drive/MyDrive/SDNext/colab",
     MODELS_ON_DRIVE="1",    # models in MyDrive/SDNext/shared/models (download once)
-    TUNNEL="colab",         # private: opened via Colab's proxy, no public URL
+    TUNNEL="both",          # colab = private window only | cloudflared = public link only | both
 )
 # Optional secrets (Colab key icon, enable notebook access): HF_TOKEN, GRADIO_AUTH ("user:pass").
 try:
@@ -44,7 +44,9 @@ os.environ["FLUX_DEV"] = "1" if FLUX_DEV else "0"
     return c
 
 LAUNCH = '''import os, subprocess, time, urllib.request, urllib.error
+import re
 from google.colab import output
+from IPython.display import display, HTML
 
 PORT = int(os.environ.get("PORT", "7860"))
 
@@ -60,10 +62,17 @@ def ready():
 proc = subprocess.Popen(["bash", "colab-sdnext.sh"], stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, text=True, bufsize=1)
 opened = False
+pub_shown = False
 try:
     for line in proc.stdout:          # streams the log and keeps the cell (runtime) alive
         print(line, end="")
-        if not opened and ready():
+        m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", line)
+        if m and not pub_shown:      # public link: show it and auto-open it
+            pub_shown = True
+            u = m.group(0)
+            display(HTML(f'<h3>Public link (anyone with it can connect): <a href="{u}" target="_blank">{u}</a></h3>'
+                         f'<script>window.open("{u}", "_blank");</script>'))
+        if not opened and ready() and os.environ.get("TUNNEL", "both") in ("colab", "both"):
             opened = True
             print("\\n>>> SD.next is up, opening the private window (allow popups if blocked)\\n")
             output.serve_kernel_port_as_window(PORT)
@@ -82,7 +91,7 @@ for facet, desc in FACETS.items():
     cells = [
         cell("markdown", f"# SD.next on Colab: {desc}\n"
              "Runtime > Change runtime type > **T4 GPU**, then **Runtime > Run all**.\n"
-             "The UI opens in a private window (only your Google account can reach it). "
+             "The UI opens in a private window (only your Google account) and a public link is shown and auto-opened. "
              "Keep the last cell running."),
         cell("code", DRIVE),
         cell("code", config(facet)),
