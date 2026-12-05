@@ -138,3 +138,12 @@ Run `./deploy-sdnext.sh --phone-setup-guide` anytime for full details.
 | **Phone Storage SFTP Sync (`--phone-init` + Tailscale)** | **Best** — full `/sdcard/SDNext` access, `termux-wake-lock`, shares Android Tailscale IP | Behind AVF NAT; requires `tailscaled` inside VM or `--phone-webdav` / Syncthing |
 | **Local On-Device Inference (no GPU)** | Requires `proot-distro` Debian (Bionic libc lacks PyTorch wheels); CPU-only (`--backend cpu`) | Debian `glibc` works natively for CPU installs (`--backend cpu`), though mobile ARM CPU is very slow for diffusion |
 
+
+## Google Colab (free tier, T4)
+
+`colab/` has one notebook per facet, each installing a single model family to fit
+Colab's ~80 GB disk / 16 GB VRAM: `sdnext_sdxl`, `sdnext_flux`, `sdnext_qwen`
+(experimental, needs quantization + offload), `sdnext_video` (Wan 2.2 5B).
+Open a notebook from GitHub in Colab, run the cells, and open the printed
+cloudflared URL. Outputs/settings persist to `MyDrive/SDNext`. Everything else
+is ephemeral, so each session reinstalls (~10 min). See `colab/colab-sdnext.sh`.
