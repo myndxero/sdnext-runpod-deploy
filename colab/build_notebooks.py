@@ -27,12 +27,10 @@ os.environ.update(
     MODELS_ON_DRIVE="1",    # models in MyDrive/SDNext/shared/models (download once)
     TUNNEL="both",          # colab = private window only | cloudflared = public link only | both
 )
-USE_LOGIN = False   # False = no Gradio login on UI/API. True = read GRADIO_AUTH ("user:pass") from Colab Secrets
-os.environ.pop("GRADIO_AUTH", None)
-# Optional secrets (Colab key icon, enable notebook access): HF_TOKEN, GRADIO_AUTH.
+# Optional secrets (Colab key icon, enable notebook access): HF_TOKEN, GRADIO_AUTH ("user:pass").
 try:
     from google.colab import userdata
-    for k in ("HF_TOKEN",) + (("GRADIO_AUTH",) if USE_LOGIN else ()):
+    for k in ("HF_TOKEN", "GRADIO_AUTH"):
         try: os.environ[k] = userdata.get(k)
         except Exception: pass
 except ImportError:
