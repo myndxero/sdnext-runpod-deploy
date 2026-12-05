@@ -166,8 +166,11 @@ local disk only holds the install. Outputs go to `colab/outputs/<facet>/`.
 Drop your own checkpoints/LoRAs/embeddings into `shared/models/{Stable-diffusion,Lora,embeddings,VAE}`.
 First load is slower (read over the Drive mount); set `MODELS_ON_DRIVE=0` for local-disk models.
 
-### Login / API keys
-Notebooks prompt for a UI/API username + password (`GRADIO_AUTH`, applied as
-`--gradio-auth` and `--api-auth`); leave the username blank for no login. The
-FLUX notebook prompts for a HuggingFace token only when `FLUX_DEV = True`
-(Colab Secrets key `HF_TOKEN` is used first if present).
+### Private launch (no public URL)
+Each notebook embeds the script (works with a private repo) and opens the UI
+through Colab's port proxy (`serve_kernel_port_as_window`), reachable only by
+your signed-in Google account. Use **Runtime > Run all**; after the one-time
+Drive permission popup it installs and opens the page itself (allow popups).
+Optional Colab Secrets: `HF_TOKEN` (gated models), `GRADIO_AUTH` (`user:pass`,
+applied to UI + API). Set `TUNNEL=cloudflared` for a public link instead.
+Regenerate notebooks after editing the script: `python3 colab/build_notebooks.py`.

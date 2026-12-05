@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Regenerate colab/sdnext_<facet>.ipynb. Each notebook embeds colab-sdnext.sh
+(so it works with a PRIVATE repo, no GitHub fetch) and opens the UI through
+Colab's private port proxy (only your signed-in Google account can open it).
+Run:  python3 colab/build_notebooks.py
+"""
+import json, pathlib
+
+here = pathlib.Path(__file__).parent
+script = (here / "colab-sdnext.sh").read_text()
+
+FACETS = {
+    "sdxl": "SDXL (~7 GB)",
+    "flux": "FLUX.2 klein 4B fp8 (~4.5 GB)",
+    "qwen": "Qwen-Image 2512 (~45 GB, experimental on T4)",
+    "video": "Wan 2.2 TI2V 5B video (~25 GB)",
+}
+
+DRIVE = '''from google.colab import drive
+drive.mount('/content/drive')'''
+
+def config(facet):
+    c = f'''import os
+os.environ.update(
+    FACET="{facet}",
+    DRIVE_DIR="/content/drive/MyDrive/SDNext/colab",
+    MODELS_ON_DRIVE="1",    # models in MyDrive/SDNext/shared/models (download once)
+    TUNNEL="colab",         # private: opened via Colab's proxy, no public URL
+)
+# Optional secrets (Colab key icon, enable notebook access): HF_TOKEN, GRADIO_AUTH ("user:pass").
+try:
+    from google.colab import userdata
+    for k in ("HF_TOKEN", "GRADIO_AUTH"):
+        try: os.environ[k] = userdata.get(k)
+        except Exception: pass
+except ImportError:
+    pass
+'''
+    if facet == "flux":
+        c += '''
+FLUX_DEV = False   # True = also fetch gated FLUX.1-dev (needs HF_TOKEN secret + license accepted)
+os.environ["FLUX_DEV"] = "1" if FLUX_DEV else "0"
+'''
+    return c
+
+LAUNCH = '''import os, subprocess, time, urllib.request, urllib.error
+from google.colab import output
+
+PORT = int(os.environ.get("PORT", "7860"))
+
+def ready():
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{PORT}/", timeout=1)
+        return True
+    except urllib.error.HTTPError:
+        return True          # 401 etc. still means the server is up
+    except Exception:
+        return False
+
+proc = subprocess.Popen(["bash", "colab-sdnext.sh"], stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, text=True, bufsize=1)
+opened = False
+try:
+    for line in proc.stdout:          # streams the log and keeps the cell (runtime) alive
+        print(line, end="")
+        if not opened and ready():
+            opened = True
+            print("\\n>>> SD.next is up, opening the private window (allow popups if blocked)\\n")
+            output.serve_kernel_port_as_window(PORT)
+except KeyboardInterrupt:
+    proc.terminate()
+print("server exited with", proc.wait())
+'''
+
+def cell(kind, src):
+    c = {"cell_type": kind, "metadata": {}, "source": src.splitlines(True)}
+    if kind == "code":
+        c.update(outputs=[], execution_count=None)
+    return c
+
+for facet, desc in FACETS.items():
+    cells = [
+        cell("markdown", f"# SD.next on Colab: {desc}\n"
+             "Runtime > Change runtime type > **T4 GPU**, then **Runtime > Run all**.\n"
+             "The UI opens in a private window (only your Google account can reach it). "
+             "Keep the last cell running."),
+        cell("code", DRIVE),
+        cell("code", config(facet)),
+        cell("code", "%%writefile colab-sdnext.sh\n" + script),
+        cell("code", LAUNCH),
+    ]
+    nb = {"cells": cells,
+          "metadata": {"accelerator": "GPU", "colab": {"provenance": []},
+                       "kernelspec": {"name": "python3", "display_name": "Python 3"}},
+          "nbformat": 4, "nbformat_minor": 0}
+    (here / f"sdnext_{facet}.ipynb").write_text(json.dumps(nb, indent=1))
+    print("wrote", f"sdnext_{facet}.ipynb")

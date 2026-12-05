@@ -21,7 +21,7 @@
 #   there), MODELS_ON_DRIVE=1 (default: models stored in the shared Drive library
 #   SDNext/shared/models, downloaded once, reused by every facet/session),
 #   SHARED_DIR, DEFAULTS_JSON (extra settings merged into the seeded
-#   config; default: $DRIVE_DIR/defaults.json if present), TUNNEL=cloudflared|none, EXTRA_ARGS, MODEL_URLS.
+#   config; default: $DRIVE_DIR/defaults.json if present), TUNNEL=colab|cloudflared|none, EXTRA_ARGS, MODEL_URLS.
 #   GRADIO_AUTH ("user:pass": protects UI + API; notebooks prompt for it).
 # The notebook mounts Drive for you; this script only reads DRIVE_DIR.
 ###############################################################################
@@ -37,7 +37,7 @@ set -Eeuo pipefail
 : "${DRIVE_DIR:=}"
 : "${MODELS_ON_DRIVE:=1}"                 # models live in the shared Drive library
 : "${SHARED_DIR:=}"                        # default: <parent of DRIVE_DIR>/shared
-: "${TUNNEL:=cloudflared}"
+: "${TUNNEL:=colab}"                       # colab (private, via notebook) | cloudflared (public URL) | none
 : "${EXTRA_ARGS:=}"
 : "${MODEL_URLS:=}"
 : "${FLUX_DEV:=0}"
