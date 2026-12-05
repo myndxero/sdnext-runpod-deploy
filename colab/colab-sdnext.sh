@@ -73,6 +73,8 @@ case "$FACET" in
 esac
 : "${MIN_FREE_GB:=$NEED}"
 
+SCRIPT_VERSION="2026-12-05-pipfix"
+log "colab-sdnext.sh version $SCRIPT_VERSION"
 log "facet=$FACET work=$WORK_DIR drive=${DRIVE_DIR:-none}"
 
 # --- preflight ---------------------------------------------------------------
