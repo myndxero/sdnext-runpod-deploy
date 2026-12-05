@@ -115,7 +115,14 @@ if [[ -n "$SDNEXT_COMMIT" && "$(git rev-parse HEAD)" != "$SDNEXT_COMMIT"* ]]; th
 fi
 log "SD.next commit: $(git rev-parse --short HEAD)"
 VENV="$SDNEXT_DIR/venv"
-[[ -x "$VENV/bin/python" ]] || python3 -m venv "$VENV"
+# Colab's python often lacks ensurepip, so a venv can come up without pip: repair it.
+[[ -x "$VENV/bin/python" && ! -f "$VENV/.installed" ]] && ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1 && rm -rf "$VENV"
+[[ -x "$VENV/bin/python" ]] || python3 -m venv --without-pip "$VENV"
+if ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+  log "venv has no pip; bootstrapping with get-pip.py"
+  curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py && "$VENV/bin/python" /tmp/get-pip.py -q \
+    || die "could not install pip into the venv"
+fi
 if [[ ! -f "$VENV/.installed" ]]; then
   log "running SD.next installer (torch + deps, ~10 min)"
   "$VENV/bin/python" -m pip install -q --upgrade pip wheel
