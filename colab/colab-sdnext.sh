@@ -19,7 +19,8 @@
 # Env knobs: FACET, HF_TOKEN, PORT(7860), WORK_DIR(/content),
 #   DRIVE_DIR (e.g. /content/drive/MyDrive/SDNext: outputs + config persist
 #   there), MODELS_ON_DRIVE=1 (cache models on Drive; needs enough Drive
-#   quota, slower), TUNNEL=cloudflared|none, EXTRA_ARGS, MODEL_URLS.
+#   quota, slower), DEFAULTS_JSON (extra settings merged into the seeded
+#   config; default: $DRIVE_DIR/defaults.json if present), TUNNEL=cloudflared|none, EXTRA_ARGS, MODEL_URLS.
 # The notebook mounts Drive for you; this script only reads DRIVE_DIR.
 ###############################################################################
 set -Eeuo pipefail
@@ -134,6 +135,37 @@ for m in "${MODELS[@]}"; do
   fi
 done
 for u in $MODEL_URLS; do fetch_file "$u" "$SDNEXT_DIR/models/Stable-diffusion/$(basename "${u%%\?*}")" || log "WARN: $u failed"; done
+
+# --- first-boot default settings -------------------------------------------------
+# Seeded ONLY if no config.json exists (a Drive-restored one always wins).
+# Override with your own JSON: DEFAULTS_JSON=/path/to/file.json (merged on top).
+if [[ ! -f "$SDNEXT_DIR/config.json" ]]; then
+  log "seeding default config.json for facet=$FACET"
+  FACET="$FACET" DEFAULTS_JSON="${DEFAULTS_JSON:-${DRIVE_DIR:+$DRIVE_DIR/defaults.json}}" \
+  "$VENV/bin/python" - "$SDNEXT_DIR/config.json" <<'PY'
+import json, os, sys
+facet = os.environ["FACET"]
+cfg = {
+    "cuda_dtype": "FP16",                 # T4 has no bf16 support
+    "diffusers_vae_tiling": True,
+    "diffusers_vae_slicing": True,
+    "diffusers_offload_mode": "balanced", # fit 16 GB VRAM
+    "samples_filename_pattern": "[seq]-[date]-[model_name]-[seed]",
+}
+per = {
+    "sdxl":  {"sd_model_checkpoint": "sd_xl_base_1.0.safetensors"},
+    "flux":  {"sd_model_checkpoint": "flux-2-klein-4b-fp8.safetensors", "sd_vae": "flux2-vae.safetensors"},
+    "qwen":  {"sd_model_checkpoint": "diffusers/qwen-image-2512", "diffusers_offload_mode": "sequential"},
+    "video": {"sd_model_checkpoint": "diffusers/wan22-ti2v-5b", "diffusers_offload_mode": "sequential"},
+}
+cfg.update(per.get(facet, {}))
+extra = os.environ.get("DEFAULTS_JSON", "")
+if extra and os.path.isfile(extra):
+    cfg.update(json.load(open(extra)))
+    print("merged overrides from", extra)
+json.dump(cfg, open(sys.argv[1], "w"), indent=2)
+PY
+fi
 
 # --- tunnel --------------------------------------------------------------------
 if [[ "$TUNNEL" == cloudflared ]]; then

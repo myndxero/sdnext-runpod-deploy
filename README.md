@@ -147,3 +147,9 @@ Colab's ~80 GB disk / 16 GB VRAM: `sdnext_sdxl`, `sdnext_flux`, `sdnext_qwen`
 Open a notebook from GitHub in Colab, run the cells, and open the printed
 cloudflared URL. Outputs/settings persist to `MyDrive/SDNext`. Everything else
 is ephemeral, so each session reinstalls (~10 min). See `colab/colab-sdnext.sh`.
+
+First boot seeds a T4-friendly `config.json` per facet (FP16, VAE tiling/slicing,
+offload, default model). It is written only if no config exists, so settings
+restored from Drive are never overwritten. Put extra overrides in
+`MyDrive/SDNext/defaults.json` (merged on top). Setting key names are
+unverified against current SD.next; unknown keys are harmless, fix in the UI.
