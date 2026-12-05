@@ -13,7 +13,10 @@ FACETS = {
     "sdxl": "SDXL (~7 GB)",
     "flux": "FLUX.2 klein 4B fp8 (~4.5 GB)",
     "qwen": "Qwen-Image 2512 (~45 GB, experimental on T4)",
-    "video": "Wan 2.2 TI2V 5B video (~25 GB)",
+    "video-ltx": "LTX-Video (~29 GB, fast)",
+    "video-wan21": "Wan 2.1 T2V 1.3B video (~29 GB)",
+    "video-wan22": "Wan 2.2 TI2V 5B video (~34 GB, tight on T4)",
+    "video-cogvideox": "CogVideoX 2B video (~14 GB)",
 }
 
 DRIVE = '''from google.colab import drive
@@ -25,8 +28,11 @@ os.environ.update(
     FACET="{facet}",
     DRIVE_DIR="/content/drive/MyDrive/SDNext/colab",
     MODELS_ON_DRIVE="1",    # models in MyDrive/SDNext/shared/models (download once)
-    TUNNEL="both",          # colab = private window only | cloudflared = public link only | both
+    TUNNEL="both",          # set by PUBLIC_LINK below
 )
+PUBLIC_LINK = True          # False = private Colab window only (no public cloudflared URL)
+SHOW_PASSWORD = False       # True = print the generated password (else read it from auth.txt on Drive)
+os.environ["TUNNEL"] = "both" if PUBLIC_LINK else "colab"
 # Optional secrets (Colab key icon, enable notebook access): HF_TOKEN, GRADIO_AUTH ("user:pass").
 try:
     from google.colab import userdata
@@ -45,7 +51,7 @@ if not os.environ.get("GRADIO_AUTH"):
         open(af, "w").write("sdnext:" + secrets.token_urlsafe(12))
     os.environ["GRADIO_AUTH"] = open(af).read().strip()
 _u, _p = os.environ["GRADIO_AUTH"].split(":", 1)
-print(f"UI/API login  ->  username: {{_u}}   password: {{_p}}")
+print(f"UI/API login  ->  username: {{_u}}   password: " + (_p if SHOW_PASSWORD else "(hidden; see My Drive/SDNext/colab/auth.txt, or set SHOW_PASSWORD = True)"))
 '''
     if facet == "flux":
         c += '''

@@ -5,7 +5,7 @@
 # Unlike deploy-sdnext.sh (RunPod, full library), this installs ONE "facet"
 # so it stays inside Colab's ~80 GB disk / 16 GB VRAM / ~12 GB RAM limits.
 #
-#   FACET=sdxl|flux|qwen|video  bash colab-sdnext.sh
+#   FACET=sdxl|flux|qwen|video-ltx|video-wan21|video-wan22|video-cogvideox  bash colab-sdnext.sh
 #
 # Facets (approx. download):
 #   sdxl   SDXL base 1.0                            ~7 GB    (safe on T4)
@@ -14,7 +14,11 @@
 #           SDNQ/quantization + offload enabled in the UI to fit a T4)
 #   qwen   Qwen-Image 2512 (20B)                    ~45 GB   (EXPERIMENTAL:
 #          needs quantization + CPU offload; ~12 GB system RAM is the limit)
-#   video  Wan 2.2 TI2V 5B (diffusers)              ~25 GB   (short clips)
+#   video-ltx        LTX-Video 2B-class (diffusers)  ~29 GB   (fast, good first pick)
+#   video-wan21      Wan 2.1 T2V 1.3B (diffusers)    ~29 GB   (lightest Wan)
+#   video-wan22      Wan 2.2 TI2V 5B (diffusers)     ~34 GB   (tight on a T4)
+#   video-cogvideox  CogVideoX 2B (diffusers)        ~14 GB   (short clips)
+#   (sizes verified against the HF repos; "video" is an alias of video-wan22)
 #
 # Env knobs: FACET, HF_TOKEN, PORT(7860), WORK_DIR(/content),
 #   DRIVE_DIR (e.g. /content/drive/MyDrive/SDNext/colab: outputs + config persist
@@ -42,6 +46,9 @@ set -Eeuo pipefail
 : "${MODEL_URLS:=}"
 : "${FLUX_DEV:=0}"
 : "${MIN_FREE_GB:=}"
+: "${SDNEXT_COMMIT:=}"                  # pin SD.next to an exact commit (reproducible)
+: "${EXTENSIONS:=0}"                    # 1 = install a small extension set (adetailer, upscale, tagcomplete, images-browser)
+: "${SHOW_PASSWORD:=0}"
 
 log() { printf '[%(%H:%M:%S)T] %s\n' -1 "$*"; }
 die() { log "ERROR: $*"; exit 1; }
@@ -56,8 +63,12 @@ case "$FACET" in
            MODELS+=("flux1-dev|file|https://huggingface.co/black-forest-labs/FLUX.1-dev/resolve/main/flux1-dev.safetensors||Stable-diffusion|24|gated"); NEED=45
          fi ;;
   qwen)  MODELS=("qwen-image-2512|hf|Qwen/Qwen-Image-2512|*.safetensors *.json|diffusers/qwen-image-2512|45|") ; NEED=65 ;;
-  video) MODELS=("wan22-ti2v-5b|hf|Wan-AI/Wan2.2-TI2V-5B-Diffusers||diffusers/wan22-ti2v-5b|25|") ; NEED=45 ;;
-  *) die "unknown FACET '$FACET' (sdxl|flux|qwen|video)" ;;
+  video-ltx)       MODELS=("ltx-video|hf|Lightricks/LTX-Video|model_index.json scheduler/* text_encoder/* tokenizer/* transformer/* vae/*|diffusers/ltx-video|29|") ; NEED=50 ;;
+  video-wan21)     MODELS=("wan21-t2v-1.3b|hf|Wan-AI/Wan2.1-T2V-1.3B-Diffusers||diffusers/wan21-t2v-1.3b|29|") ; NEED=50 ;;
+  video|video-wan22) FACET=video-wan22
+                   MODELS=("wan22-ti2v-5b|hf|Wan-AI/Wan2.2-TI2V-5B-Diffusers||diffusers/wan22-ti2v-5b|34|") ; NEED=55 ;;
+  video-cogvideox) MODELS=("cogvideox-2b|hf|zai-org/CogVideoX-2b||diffusers/cogvideox-2b|14|") ; NEED=35 ;;
+  *) die "unknown FACET '$FACET' (sdxl|flux|qwen|video-ltx|video-wan21|video-wan22|video-cogvideox)" ;;
 esac
 : "${MIN_FREE_GB:=$NEED}"
 
@@ -70,6 +81,9 @@ command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,memory.total --f
 [[ -n "$DRIVE_DIR" && "$MODELS_ON_DRIVE" == 1 ]] && MIN_FREE_GB=15   # models don't use local disk
 free_gb=$(df -BG --output=avail "$WORK_DIR" | tail -1 | tr -dc '0-9')
 (( free_gb >= MIN_FREE_GB )) || die "only ${free_gb} GB free, facet needs ~${MIN_FREE_GB} GB"
+ram_gb=$(awk '/MemTotal/{printf "%d", $2/1048576}' /proc/meminfo)
+log "system RAM: ${ram_gb} GB"
+[[ "$FACET" == qwen ]] && (( ram_gb < 24 )) && log "WARNING: qwen (20B) with ${ram_gb} GB RAM may fail to load; enable quantization + offload in the UI"
 SUDO=""; [[ $EUID -ne 0 ]] && command -v sudo >/dev/null && SUDO=sudo
 
 # --- system deps ---------------------------------------------------------------
@@ -85,6 +99,11 @@ if [[ ! -d "$SDNEXT_DIR/.git" ]]; then
   git clone --depth 1 --branch "$SDNEXT_BRANCH" "$SDNEXT_REPO" "$SDNEXT_DIR"
 fi
 cd "$SDNEXT_DIR"
+if [[ -n "$SDNEXT_COMMIT" && "$(git rev-parse HEAD)" != "$SDNEXT_COMMIT"* ]]; then
+  log "pinning SD.next to $SDNEXT_COMMIT"
+  git fetch --depth 1 origin "$SDNEXT_COMMIT" && git checkout -q FETCH_HEAD || die "cannot pin commit $SDNEXT_COMMIT"
+fi
+log "SD.next commit: $(git rev-parse --short HEAD)"
 VENV="$SDNEXT_DIR/venv"
 [[ -x "$VENV/bin/python" ]] || python3 -m venv "$VENV"
 if [[ ! -f "$VENV/.installed" ]]; then
@@ -93,6 +112,17 @@ if [[ ! -f "$VENV/.installed" ]]; then
   "$VENV/bin/python" installer.py --use-cuda --skip-extensions
   "$VENV/bin/python" -m pip install -q -U "huggingface_hub[cli]" hf_transfer
   touch "$VENV/.installed"
+fi
+
+# --- optional extensions (installed by SD.next on startup) -------------------------
+if [[ "$EXTENSIONS" == 1 ]]; then
+  for e in "adetailer|https://github.com/Bing-su/adetailer.git" \
+           "ultimate-upscale-for-automatic1111|https://github.com/DenOfEquity/UltimateSDUpscale.git" \
+           "a1111-sd-webui-tagcomplete|https://github.com/DominikDoom/a1111-sd-webui-tagcomplete.git" \
+           "stable-diffusion-webui-images-browser|https://github.com/aka7774/stable-diffusion-webui-images-browser.git"; do
+    n="${e%%|*}"; u="${e#*|}"
+    [[ -d "$SDNEXT_DIR/extensions/$n" ]] || git clone --depth 1 -q "$u" "$SDNEXT_DIR/extensions/$n" || log "WARN: extension $n failed"
+  done
 fi
 
 # --- persistence: Drive for outputs/config, optionally models --------------------
@@ -137,11 +167,13 @@ for m in "${MODELS[@]}"; do
   dest="$SDNEXT_DIR/models/$sub"
   log "model $id (~${size} GB)"
   if [[ "$kind" == file ]]; then
-    fetch_file "$src" "$dest/$(basename "$src")" || log "WARN: $id failed"
+    ok=0; for try in 1 2 3; do fetch_file "$src" "$dest/$(basename "$src")" && { ok=1; break; }; log "retry $try for $id"; sleep 5; done
+    (( ok )) || log "WARN: $id failed after retries"
   else
     args=("$src" --local-dir "$dest")
     [[ -n "$inc" ]] && { for p in $inc; do args+=(--include "$p"); done; }
-    "$VENV/bin/hf" download "${args[@]}" || log "WARN: $id failed"
+    ok=0; for try in 1 2 3; do "$VENV/bin/hf" download "${args[@]}" && { ok=1; break; }; log "retry $try for $id"; sleep 5; done
+    (( ok )) || log "WARN: $id failed after retries; rerun to resume"
   fi
 done
 for u in $MODEL_URLS; do fetch_file "$u" "$SDNEXT_DIR/models/Stable-diffusion/$(basename "${u%%\?*}")" || log "WARN: $u failed"; done
@@ -166,7 +198,10 @@ per = {
     "sdxl":  {"sd_model_checkpoint": "sd_xl_base_1.0.safetensors"},
     "flux":  {"sd_model_checkpoint": "flux-2-klein-4b-fp8.safetensors", "sd_vae": "flux2-vae.safetensors"},
     "qwen":  {"sd_model_checkpoint": "diffusers/qwen-image-2512", "diffusers_offload_mode": "sequential"},
-    "video": {"sd_model_checkpoint": "diffusers/wan22-ti2v-5b", "diffusers_offload_mode": "sequential"},
+    "video-ltx":       {"sd_model_checkpoint": "diffusers/ltx-video", "diffusers_offload_mode": "balanced"},
+    "video-wan21":     {"sd_model_checkpoint": "diffusers/wan21-t2v-1.3b", "diffusers_offload_mode": "balanced"},
+    "video-wan22":     {"sd_model_checkpoint": "diffusers/wan22-ti2v-5b", "diffusers_offload_mode": "sequential"},
+    "video-cogvideox": {"sd_model_checkpoint": "diffusers/cogvideox-2b", "diffusers_offload_mode": "sequential"},
 }
 cfg.update(per.get(facet, {}))
 extra = os.environ.get("DEFAULTS_JSON", "")

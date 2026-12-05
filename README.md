@@ -143,7 +143,7 @@ Run `./deploy-sdnext.sh --phone-setup-guide` anytime for full details.
 
 `colab/` has one notebook per facet, each installing a single model family to fit
 Colab's ~80 GB disk / 16 GB VRAM: `sdnext_sdxl`, `sdnext_flux`, `sdnext_qwen`
-(experimental, needs quantization + offload), `sdnext_video` (Wan 2.2 5B).
+(experimental, needs quantization + offload), `sdnext_video-ltx`, `sdnext_video-wan21`, `sdnext_video-wan22`, `sdnext_video-cogvideox`.
 Open a notebook from GitHub in Colab, run the cells, and open the printed
 cloudflared URL. Outputs/settings persist to `MyDrive/SDNext/colab`. Everything else
 is ephemeral, so each session reinstalls (~10 min). See `colab/colab-sdnext.sh`.
@@ -178,3 +178,14 @@ Regenerate notebooks after editing the script: `python3 colab/build_notebooks.py
 Default login: with no `GRADIO_AUTH` secret, the notebook generates a random
 password once, saves it to `My Drive/SDNext/colab/auth.txt`, applies it to the
 UI + API and prints it in the config cell's output. A `GRADIO_AUTH` secret overrides it.
+
+### Status / known issues
+- **Not yet verified on a real Colab T4.** Model repos and sizes were checked against
+  Hugging Face; SD.next setting keys, Video-tab support per model, and Colab's
+  proxy window with Gradio are unverified. First run may need tweaks.
+- Config-cell flags: `PUBLIC_LINK` (False = private window only), `SHOW_PASSWORD`,
+  and env `SDNEXT_COMMIT` (pin SD.next), `EXTENSIONS=1` (adetailer, upscale,
+  tagcomplete, images-browser), `MODELS_ON_DRIVE`.
+- Qwen-Image (20B) may not fit ~12 GB system RAM; Wan 2.2 5B is tight on a T4.
+- Free Colab can disconnect or be restricted for SD web UIs; each session reinstalls (~10 min).
+- Some model licenses restrict commercial use; check each model card.
