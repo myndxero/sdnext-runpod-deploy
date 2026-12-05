@@ -174,3 +174,7 @@ Drive permission popup it installs and opens the page itself (allow popups).
 Optional Colab Secrets: `HF_TOKEN` (gated models), `GRADIO_AUTH` (`user:pass`,
 applied to UI + API). `TUNNEL` defaults to `both` (private window + public cloudflared link, auto-opened); set `colab` for private only, `cloudflared` for public only. The public link needs `GRADIO_AUTH` to be safe.
 Regenerate notebooks after editing the script: `python3 colab/build_notebooks.py`.
+
+Default login: with no `GRADIO_AUTH` secret, the notebook generates a random
+password once, saves it to `My Drive/SDNext/colab/auth.txt`, applies it to the
+UI + API and prints it in the config cell's output. A `GRADIO_AUTH` secret overrides it.

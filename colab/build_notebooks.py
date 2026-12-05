@@ -35,6 +35,17 @@ try:
         except Exception: pass
 except ImportError:
     pass
+
+# Default login: if no GRADIO_AUTH secret, generate a random one once and keep it on Drive.
+if not os.environ.get("GRADIO_AUTH"):
+    import secrets
+    af = os.path.join(os.environ["DRIVE_DIR"], "auth.txt")
+    os.makedirs(os.path.dirname(af), exist_ok=True)
+    if not os.path.isfile(af):
+        open(af, "w").write("sdnext:" + secrets.token_urlsafe(12))
+    os.environ["GRADIO_AUTH"] = open(af).read().strip()
+_u, _p = os.environ["GRADIO_AUTH"].split(":", 1)
+print(f"UI/API login  ->  username: {_u}   password: {_p}")
 '''
     if facet == "flux":
         c += '''
