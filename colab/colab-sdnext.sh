@@ -22,6 +22,7 @@
 #   SDNext/shared/models, downloaded once, reused by every facet/session),
 #   SHARED_DIR, DEFAULTS_JSON (extra settings merged into the seeded
 #   config; default: $DRIVE_DIR/defaults.json if present), TUNNEL=cloudflared|none, EXTRA_ARGS, MODEL_URLS.
+#   GRADIO_AUTH ("user:pass": protects UI + API; notebooks prompt for it).
 # The notebook mounts Drive for you; this script only reads DRIVE_DIR.
 ###############################################################################
 set -Eeuo pipefail
@@ -196,5 +197,12 @@ fi
 
 # --- launch (foreground: keeps the notebook cell alive = keeps the runtime) -----
 log "starting SD.next on :$PORT"
+AUTH_ARGS=()
+if [[ -n "${GRADIO_AUTH:-}" ]]; then
+  AUTH_ARGS=(--gradio-auth "$GRADIO_AUTH" --api-auth "$GRADIO_AUTH")   # user:pass for UI + API
+  log "login enabled for UI and API"
+else
+  log "WARNING: no GRADIO_AUTH set; anyone with the tunnel URL has full access"
+fi
 # shellcheck disable=SC2086
-exec "$VENV/bin/python" launch.py --use-cuda --listen --port "$PORT" --api-log $EXTRA_ARGS
+exec "$VENV/bin/python" launch.py --use-cuda --listen --port "$PORT" --api-log "${AUTH_ARGS[@]}" $EXTRA_ARGS
