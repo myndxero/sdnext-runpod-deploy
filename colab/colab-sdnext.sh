@@ -18,8 +18,9 @@
 #
 # Env knobs: FACET, HF_TOKEN, PORT(7860), WORK_DIR(/content),
 #   DRIVE_DIR (e.g. /content/drive/MyDrive/SDNext/colab: outputs + config persist
-#   there), MODELS_ON_DRIVE=1 (cache models on Drive; needs enough Drive
-#   quota, slower), DEFAULTS_JSON (extra settings merged into the seeded
+#   there), MODELS_ON_DRIVE=1 (default: models stored in the shared Drive library
+#   SDNext/shared/models, downloaded once, reused by every facet/session),
+#   SHARED_DIR, DEFAULTS_JSON (extra settings merged into the seeded
 #   config; default: $DRIVE_DIR/defaults.json if present), TUNNEL=cloudflared|none, EXTRA_ARGS, MODEL_URLS.
 # The notebook mounts Drive for you; this script only reads DRIVE_DIR.
 ###############################################################################
@@ -33,7 +34,8 @@ set -Eeuo pipefail
 : "${PORT:=7860}"
 : "${HF_TOKEN:=}"
 : "${DRIVE_DIR:=}"
-: "${MODELS_ON_DRIVE:=0}"
+: "${MODELS_ON_DRIVE:=1}"                 # models live in the shared Drive library
+: "${SHARED_DIR:=}"                        # default: <parent of DRIVE_DIR>/shared
 : "${TUNNEL:=cloudflared}"
 : "${EXTRA_ARGS:=}"
 : "${MODEL_URLS:=}"
@@ -63,6 +65,8 @@ log "facet=$FACET work=$WORK_DIR drive=${DRIVE_DIR:-none}"
 # --- preflight ---------------------------------------------------------------
 command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader \
   || die "no GPU: Runtime > Change runtime type > T4 GPU"
+[[ -z "$SHARED_DIR" && -n "$DRIVE_DIR" ]] && SHARED_DIR="$(dirname "$DRIVE_DIR")/shared"
+[[ -n "$DRIVE_DIR" && "$MODELS_ON_DRIVE" == 1 ]] && MIN_FREE_GB=15   # models don't use local disk
 free_gb=$(df -BG --output=avail "$WORK_DIR" | tail -1 | tr -dc '0-9')
 (( free_gb >= MIN_FREE_GB )) || die "only ${free_gb} GB free, facet needs ~${MIN_FREE_GB} GB"
 SUDO=""; [[ $EUID -ne 0 ]] && command -v sudo >/dev/null && SUDO=sudo
@@ -98,11 +102,16 @@ link_to_drive() { # <local path> <drive subpath>
   [[ -L "$loc" ]] || ln -s "$dst" "$loc"
 }
 if [[ -n "$DRIVE_DIR" && -d "$DRIVE_DIR" ]]; then
-  link_to_drive "$SDNEXT_DIR/outputs" outputs
+  link_to_drive "$SDNEXT_DIR/outputs" "outputs/$FACET"
   for f in config.json ui-config.json styles.csv; do   # restore saved settings
     [[ -f "$DRIVE_DIR/$f" ]] && cp -f "$DRIVE_DIR/$f" "$SDNEXT_DIR/$f"
   done
-  [[ "$MODELS_ON_DRIVE" == 1 ]] && link_to_drive "$SDNEXT_DIR/models" models
+  if [[ "$MODELS_ON_DRIVE" == 1 ]]; then   # shared model library (all envs/facets)
+    mkdir -p "$SHARED_DIR/models"/{Stable-diffusion,VAE,Lora,embeddings,diffusers}
+    if [[ -d "$SDNEXT_DIR/models" && ! -L "$SDNEXT_DIR/models" ]]; then cp -an "$SDNEXT_DIR/models"/. "$SHARED_DIR/models"/ 2>/dev/null || true; rm -rf "$SDNEXT_DIR/models"; fi
+    [[ -L "$SDNEXT_DIR/models" ]] || ln -s "$SHARED_DIR/models" "$SDNEXT_DIR/models"
+    log "model library: $SHARED_DIR/models"
+  fi
 else
   log "no DRIVE_DIR: outputs/settings will be lost when the runtime ends"
 fi

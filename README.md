@@ -158,3 +158,10 @@ unverified against current SD.next; unknown keys are harmless, fix in the UI.
 One root folder, `My Drive/SDNext/`, split per environment: `colab/` (notebooks),
 `runpod/` (deploy-sdnext.sh, `DRIVE_ROOT=SDNext/runpod`), and `local/` (reserved
 for running SD.next on your own machine).
+
+### Shared model library
+Colab models live in `My Drive/SDNext/shared/models` (symlinked into SD.next as
+`models/`), so each model downloads once and every facet/session reuses it;
+local disk only holds the install. Outputs go to `colab/outputs/<facet>/`.
+Drop your own checkpoints/LoRAs/embeddings into `shared/models/{Stable-diffusion,Lora,embeddings,VAE}`.
+First load is slower (read over the Drive mount); set `MODELS_ON_DRIVE=0` for local-disk models.
